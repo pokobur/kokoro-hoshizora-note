@@ -82,6 +82,8 @@ export function StaffSettingsScreen() {
   const [facilityCopiedNotice, setFacilityCopiedNotice] = useState<string | null>(null);
   const [isMigratingLegacy, setIsMigratingLegacy] = useState(false);
   const [legacyMigrationNotice, setLegacyMigrationNotice] = useState<string | null>(null);
+  const [isDeletingAll, setIsDeletingAll] = useState(false);
+  const [deleteAllError, setDeleteAllError] = useState<string | null>(null);
 
   const [selectedChildId, setSelectedChildId] = useState<string>('all');
   const [exportSearchQuery, setExportSearchQuery] = useState('');
@@ -280,10 +282,10 @@ export function StaffSettingsScreen() {
     }
     return {
       title: '全データの削除',
-      message: '本当にすべてのこどもと記録（夜空・秘密ポケット・育成記録・所属）を削除しますか？',
+      message: `施設「${facility?.name ?? ''}」とすべてのデータ（所属・こども・こどもの記録・育成記録・コメント・秘密ポケット・参照ログ・お知らせ・既読状態・職員情報）を削除し、初期状態にもどしますか？\nこの操作は取り消せません。`,
       confirmLabel: '削除する',
     };
-  }, [pendingConfirm]);
+  }, [facility?.name, pendingConfirm]);
 
   const handleExecuteConfirm = async () => {
     if (!pendingConfirm) return;
@@ -292,6 +294,7 @@ export function StaffSettingsScreen() {
       setAffiliationNotice(
         `所属「${pendingConfirm.affiliation.name}」を削除しました（該当のこどもと職員は「未所属」になりました）。`
       );
+      setPendingConfirm(null);
     } else if (pendingConfirm.type === 'staff') {
       try {
         await removeStaffMember(pendingConfirm.member.id);
@@ -299,10 +302,19 @@ export function StaffSettingsScreen() {
       } catch (err) {
         setStaffError(formatFirebaseAuthError(err));
       }
+      setPendingConfirm(null);
     } else if (pendingConfirm.type === 'clear-all') {
-      await resetAllDataEmpty();
+      setPendingConfirm(null);
+      setDeleteAllError(null);
+      setIsDeletingAll(true);
+      try {
+        await resetAllDataEmpty();
+      } catch (err) {
+        setDeleteAllError(formatFirebaseAuthError(err));
+      } finally {
+        setIsDeletingAll(false);
+      }
     }
-    setPendingConfirm(null);
   };
 
   const kioskShareUrl =
@@ -1187,16 +1199,40 @@ export function StaffSettingsScreen() {
         <section className="card-panel">
           <h2 className="heading-section">データの削除</h2>
           <p className="text-muted" style={{ marginTop: 0 }}>
-            登録されているすべてのこども・記録・育成記録・所属データを削除して初期化します。
+            施設配下のすべてのデータ（所属・こども・こどもの記録・育成記録・コメント・秘密ポケット・参照ログ・お知らせ・既読状態・職員情報）を削除し、施設作成の初期状態にもどします。
           </p>
 
-          <button
-            type="button"
-            className="btn btn-outline"
-            onClick={() => setPendingConfirm({ type: 'clear-all' })}
-          >
-            全データを削除する
-          </button>
+          {deleteAllError && (
+            <div
+              className="notice-box"
+              style={{
+                marginBottom: '12px',
+                borderColor: '#d9c5be',
+                backgroundColor: '#faf3f0',
+                color: '#7f4c3f',
+              }}
+            >
+              {deleteAllError}
+            </div>
+          )}
+
+          {isAdmin ? (
+            <button
+              type="button"
+              className="btn btn-outline"
+              disabled={isDeletingAll}
+              onClick={() => {
+                setDeleteAllError(null);
+                setPendingConfirm({ type: 'clear-all' });
+              }}
+            >
+              {isDeletingAll ? '削除中…' : '全データを削除する'}
+            </button>
+          ) : (
+            <p className="text-muted" style={{ margin: 0, fontSize: '0.84rem' }}>
+              全データの削除は管理者アカウントのみ実行できます。
+            </p>
+          )}
         </section>
       </div>
 

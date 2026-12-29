@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useAppData } from '../../context/AppDataContext';
 import { formatFirebaseAuthError } from '../../services/firebase';
 import { BrandMark } from '../common/BrandMark';
@@ -6,9 +6,17 @@ import { BrandMark } from '../common/BrandMark';
 type AuthMode = 'login' | 'register';
 
 export function StaffLoginScreen() {
-  const { authReady, loginStaff, registerFacilityAndAdmin } = useAppData();
+  const {
+    authReady,
+    postResetNotice,
+    clearPostResetNotice,
+    loginStaff,
+    registerFacilityAndAdmin,
+  } = useAppData();
 
-  const [mode, setMode] = useState<AuthMode>('login');
+  const [mode, setMode] = useState<AuthMode>(() =>
+    postResetNotice ? 'register' : 'login'
+  );
   const [facilityName, setFacilityName] = useState('');
   const [staffName, setStaffName] = useState('');
   const [email, setEmail] = useState('');
@@ -16,9 +24,16 @@ export function StaffLoginScreen() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (postResetNotice) {
+      setMode('register');
+    }
+  }, [postResetNotice]);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage(null);
+    clearPostResetNotice();
     setIsSubmitting(true);
     try {
       if (mode === 'register') {
@@ -99,6 +114,15 @@ export function StaffLoginScreen() {
               新規登録（施設を作成）
             </button>
           </div>
+
+          {postResetNotice && (
+            <div
+              className="notice-box notice-box-green"
+              style={{ marginBottom: '16px', fontSize: '0.88rem' }}
+            >
+              {postResetNotice}
+            </div>
+          )}
 
           {!authReady ? (
             <p className="text-muted" style={{ margin: 0 }}>

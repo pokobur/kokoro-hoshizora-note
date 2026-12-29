@@ -9,6 +9,7 @@ import {
 } from 'react';
 import {
   createUserWithEmailAndPassword,
+  deleteUser,
   onAuthStateChanged,
   signInAnonymously,
   signInWithEmailAndPassword,
@@ -39,6 +40,7 @@ import {
   createStaffMemberInFirestore,
   deleteAffiliationCascade,
   deleteChildCascade,
+  deleteFacilityAndAllData,
   deleteKioskSession,
   deleteReflectionAndNotifications,
   deleteStaffMemberInFirestore,
@@ -49,7 +51,6 @@ import {
   lockSecretPocketGrant,
   migrateLegacyDataToFirestore,
   readLegacyLocalStorageData,
-  resetFacilityDataInFirestore,
   resolveFacilityByCode,
   saveAffiliationDoc,
   saveChildDoc,
@@ -163,6 +164,8 @@ interface AppDataContextType {
   kioskFacility: KioskFacilityInfo | null;
   kioskActiveChildId: string | null;
   legacyLocalData: AppDataState | null;
+  postResetNotice: string | null;
+  clearPostResetNotice: () => void;
   registerFacilityAndAdmin: (
     facilityName: string,
     staffName: string,
@@ -296,6 +299,11 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
   const [legacyLocalData, setLegacyLocalData] = useState<AppDataState | null>(() =>
     readLegacyLocalStorageData(validateAppDataState)
   );
+  const [postResetNotice, setPostResetNotice] = useState<string | null>(null);
+
+  const clearPostResetNotice = useCallback(() => {
+    setPostResetNotice(null);
+  }, []);
 
   const dataRef = useRef(data);
   const facilityRef = useRef(facility);
@@ -642,6 +650,7 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
       email: string,
       password: string
     ) => {
+      setPostResetNotice(null);
       suppressAuthObserverRef.current = true;
       try {
         if (auth.currentUser) {
@@ -674,6 +683,7 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
 
   const loginStaff = useCallback(
     async (email: string, password: string) => {
+      setPostResetNotice(null);
       suppressAuthObserverRef.current = true;
       try {
         if (auth.currentUser) {
@@ -2102,10 +2112,41 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
 
   const resetAllDataEmpty = useCallback(async () => {
     const fac = facilityRef.current;
-    if (!fac) return;
-    await resetFacilityDataInFirestore(fac.id, dataRef.current.staffMembers);
-    markLocalRevision();
-  }, [markLocalRevision]);
+    const staff = currentStaffRef.current;
+    if (!fac || !staff) {
+      throw new Error('施設情報またはログイン情報が見つかりません。');
+    }
+    if (staff.role !== 'admin') {
+      throw new Error('全データの削除は管理者アカウントのみ実行できます。');
+    }
+
+    suppressAuthObserverRef.current = true;
+    stopAllListeners();
+    try {
+      await deleteFacilityAndAllData({ facility: fac, adminUid: staff.id });
+      sessionStorage.removeItem(KIOSK_CODE_SESSION_KEY);
+      setFacility(null);
+      setCurrentStaff(null);
+      setKioskFacility(null);
+      setKioskActiveChildId(null);
+      setData(createEmptyData());
+      setHasPendingSync(false);
+
+      const user = auth.currentUser;
+      if (user) {
+        try {
+          await deleteUser(user);
+        } catch {
+          await signOut(auth);
+        }
+      }
+      setPostResetNotice(
+        '施設とすべてのデータを削除しました。新しく施設を作成して始められます。'
+      );
+    } finally {
+      suppressAuthObserverRef.current = false;
+    }
+  }, [stopAllListeners]);
 
   const restoreFromDriveData = useCallback(
     async (nextData: AppDataState) => {
@@ -2135,6 +2176,8 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
     kioskFacility,
     kioskActiveChildId,
     legacyLocalData,
+    postResetNotice,
+    clearPostResetNotice,
     registerFacilityAndAdmin,
     loginStaff,
     logoutStaff,

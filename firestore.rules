@@ -33,6 +33,7 @@ rules_version = '2';
 //   - facilityCode: string (required, immutable, non-empty, <= 64 chars)
 //   - createdAt: string (required, immutable, non-empty, <= 64 chars)
 //   - createdByUid: string (required, immutable, 1..128 chars)
+//   - resetInProgress: bool (optional, irreversible once true; used for full facility deletion)
 //
 // Subcollection: facilities/{facilityId}/kioskSessions/{anonUid}
 // Document ID: Anonymous Firebase Auth UID
@@ -290,6 +291,12 @@ service cloud.firestore {
              get(userProfilePath()).data.role == 'admin';
     }
 
+    function isFacilityResetting(facilityId) {
+      return exists(facilityPath(facilityId)) &&
+             'resetInProgress' in get(facilityPath(facilityId)).data &&
+             get(facilityPath(facilityId)).data.resetInProgress == true;
+    }
+
     function isKioskBoundToFacility(facilityId) {
       return isAnonAuth() &&
              exists(kioskSessionPath(facilityId)) &&
@@ -354,14 +361,15 @@ service cloud.firestore {
     }
 
     function isValidFacility(data, facilityId) {
-      return hasOnlyAllowedFields(['id', 'name', 'facilityCode', 'createdAt', 'createdByUid']) &&
+      return hasOnlyAllowedFields(['id', 'name', 'facilityCode', 'createdAt', 'createdByUid', 'resetInProgress']) &&
              hasRequiredFields(['id', 'name', 'facilityCode', 'createdAt', 'createdByUid']) &&
              isNonEmptyString(data.id, 128) &&
              data.id == facilityId &&
              isNonEmptyString(data.name, 200) &&
              isNonEmptyString(data.facilityCode, 64) &&
              isNonEmptyString(data.createdAt, 64) &&
-             isNonEmptyString(data.createdByUid, 128);
+             isNonEmptyString(data.createdByUid, 128) &&
+             isValidOptionalBool(data, 'resetInProgress');
     }
 
     function isValidKioskSession(data, facilityId, anonUid) {
@@ -589,7 +597,10 @@ service cloud.firestore {
                        existsAfter(facilityPath(request.resource.data.facilityId)) &&
                        getAfter(facilityPath(request.resource.data.facilityId)).data.createdByUid == request.auth.uid &&
                        getAfter(facilityPath(request.resource.data.facilityId)).data.facilityCode == code;
-      allow update, delete: if false;
+      allow update: if false;
+      allow delete: if resource != null &&
+                       isFacilityAdmin(resource.data.facilityId) &&
+                       isFacilityResetting(resource.data.facilityId);
     }
 
     // 2. userProfiles/{uid}
@@ -614,24 +625,28 @@ service cloud.firestore {
                        areImmutableFieldsUnchanged(['uid', 'facilityId', 'createdAt']);
       allow delete: if resource != null &&
                        isFacilityAdmin(resource.data.facilityId) &&
-                       request.auth.uid != uid;
+                       (request.auth.uid != uid || isFacilityResetting(resource.data.facilityId));
     }
 
     // 3. facilities/{facilityId}
     match /facilities/{facilityId} {
       allow get: if isStaffOfFacility(facilityId);
-      allow list, delete: if false;
+      allow list: if false;
       allow create: if isNonAnonAuth() &&
                        isValidFacility(request.resource.data, facilityId) &&
-                       request.resource.data.createdByUid == request.auth.uid;
+                       request.resource.data.createdByUid == request.auth.uid &&
+                       (!('resetInProgress' in request.resource.data) || request.resource.data.resetInProgress == false);
       allow update: if isFacilityAdmin(facilityId) &&
                        isValidFacility(request.resource.data, facilityId) &&
-                       areImmutableFieldsUnchanged(['id', 'facilityCode', 'createdByUid', 'createdAt']);
+                       areImmutableFieldsUnchanged(['id', 'facilityCode', 'createdByUid', 'createdAt']) &&
+                       !('resetInProgress' in resource.data && resource.data.resetInProgress == true && (!('resetInProgress' in request.resource.data) || request.resource.data.resetInProgress != true));
+      allow delete: if isFacilityAdmin(facilityId) && isFacilityResetting(facilityId);
 
       // 4. facilities/{facilityId}/kioskSessions/{anonUid}
       match /kioskSessions/{anonUid} {
-        allow get: if isAnonAuth() && isOwner(anonUid);
-        allow list: if false;
+        allow get: if (isAnonAuth() && isOwner(anonUid)) ||
+                      (isFacilityAdmin(facilityId) && isFacilityResetting(facilityId));
+        allow list: if isFacilityAdmin(facilityId) && isFacilityResetting(facilityId);
         allow create: if isAnonAuth() &&
                          isOwner(anonUid) &&
                          uidUnchanged() &&
@@ -659,7 +674,8 @@ service cloud.firestore {
                              request.resource.data.passcodeAttempt == get(childPath(facilityId, request.resource.data.activeChildId)).data.passcode
                            )
                          );
-        allow delete: if isAnonAuth() && isOwner(anonUid);
+        allow delete: if (isAnonAuth() && isOwner(anonUid)) ||
+                         (isFacilityAdmin(facilityId) && isFacilityResetting(facilityId));
       }
 
       // 5. facilities/{facilityId}/affiliations/{affiliationId}
@@ -691,7 +707,8 @@ service cloud.firestore {
         allow update: if isFacilityAdmin(facilityId) &&
                          isValidStaffMember(request.resource.data, staffUid) &&
                          areImmutableFieldsUnchanged(['uid', 'id', 'facilityId', 'createdAt']);
-        allow delete: if isFacilityAdmin(facilityId) && request.auth.uid != staffUid;
+        allow delete: if isFacilityAdmin(facilityId) &&
+                         (request.auth.uid != staffUid || isFacilityResetting(facilityId));
       }
 
       // 7. facilities/{facilityId}/children/{childId}
@@ -741,7 +758,8 @@ service cloud.firestore {
                          isStaffEligibleForSecret(facilityId, resource.data.childId) &&
                          exists(/databases/$(database)/documents/facilities/$(facilityId)/secretAccessGrants/$(request.auth.uid + '_' + resource.data.childId))
                        ) ||
-                       (resource != null && isKioskActiveChild(facilityId, resource.data.childId));
+                       (resource != null && isKioskActiveChild(facilityId, resource.data.childId)) ||
+                       (isFacilityAdmin(facilityId) && isFacilityResetting(facilityId));
         allow create: if isValidSecretEntry(request.resource.data, entryId) &&
                          (
                            isKioskActiveChild(facilityId, request.resource.data.childId) ||
@@ -759,12 +777,15 @@ service cloud.firestore {
 
       // 10. facilities/{facilityId}/secretAccessGrants/{grantId}
       match /secretAccessGrants/{grantId} {
-        allow get: if isStaffOfFacility(facilityId) &&
-                      (
-                        (resource != null && resource.data.staffUid == request.auth.uid) ||
-                        (resource == null && grantId.matches('^' + request.auth.uid + '_.*'))
-                      );
-        allow list: if false;
+        allow get: if (
+                        isStaffOfFacility(facilityId) &&
+                        (
+                          (resource != null && resource.data.staffUid == request.auth.uid) ||
+                          (resource == null && grantId.matches('^' + request.auth.uid + '_.*'))
+                        )
+                      ) ||
+                      (isFacilityAdmin(facilityId) && isFacilityResetting(facilityId));
+        allow list: if isFacilityAdmin(facilityId) && isFacilityResetting(facilityId);
         allow create: if isStaffOfFacility(facilityId) &&
                          isValidSecretAccessGrant(request.resource.data, grantId) &&
                          exists(childPath(facilityId, request.resource.data.childId)) &&
@@ -784,9 +805,12 @@ service cloud.firestore {
                          getAfter(/databases/$(database)/documents/facilities/$(facilityId)/secretAccessLogs/$(request.resource.data.logId)).data.staffUid == request.auth.uid &&
                          getAfter(/databases/$(database)/documents/facilities/$(facilityId)/secretAccessLogs/$(request.resource.data.logId)).data.childId == request.resource.data.childId &&
                          getAfter(/databases/$(database)/documents/facilities/$(facilityId)/secretAccessLogs/$(request.resource.data.logId)).data.reason.trim().size() > 0;
-        allow delete: if isStaffOfFacility(facilityId) &&
-                         resource != null &&
-                         resource.data.staffUid == request.auth.uid;
+        allow delete: if (
+                           isStaffOfFacility(facilityId) &&
+                           resource != null &&
+                           resource.data.staffUid == request.auth.uid
+                         ) ||
+                         (isFacilityAdmin(facilityId) && isFacilityResetting(facilityId));
       }
 
       // 11. facilities/{facilityId}/secretAccessLogs/{logId}
@@ -795,7 +819,8 @@ service cloud.firestore {
         allow create: if isStaffOfFacility(facilityId) &&
                          isValidSecretAccessLog(request.resource.data, logId) &&
                          existsAfter(childPath(facilityId, request.resource.data.childId));
-        allow update, delete: if false;
+        allow update: if false;
+        allow delete: if isFacilityAdmin(facilityId) && isFacilityResetting(facilityId);
       }
 
       // 12. facilities/{facilityId}/staffNotes/{noteId}
@@ -843,7 +868,8 @@ service cloud.firestore {
 
       // 14. facilities/{facilityId}/staffReadStates/{staffUid}
       match /staffReadStates/{staffUid} {
-        allow read: if isStaffOfFacility(facilityId) && isOwner(staffUid);
+        allow read: if (isStaffOfFacility(facilityId) && isOwner(staffUid)) ||
+                       (isFacilityAdmin(facilityId) && isFacilityResetting(facilityId));
         allow create: if isStaffOfFacility(facilityId) &&
                          isOwner(staffUid) &&
                          isValidStaffReadState(request.resource.data, staffUid);

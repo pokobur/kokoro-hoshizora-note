@@ -571,7 +571,7 @@ export async function migrateLegacyDataToFirestore(params: {
   };
 }
 
-export async function resetFacilityDataInFirestore(
+export async function clearFacilityContentForRestore(
   facilityId: string,
   staffMembers: StaffMember[]
 ): Promise<void> {
@@ -580,7 +580,6 @@ export async function resetFacilityDataInFirestore(
     'affiliations',
     'children',
     'reflections',
-    'secretEntries',
     'staffNotes',
     'notifications',
   ] as const;
@@ -612,6 +611,63 @@ export async function resetFacilityDataInFirestore(
   await commitOperations(ops);
 }
 
+export async function deleteFacilityAndAllData(params: {
+  facility: FacilityInfo;
+  adminUid: string;
+}): Promise<void> {
+  const { facility, adminUid } = params;
+  const facilityId = facility.id;
+
+  // Step 1: Mark facility as resetting so admin cleanup rules take effect atomically
+  await updateDoc(doc(db, 'facilities', facilityId), {
+    resetInProgress: true,
+  });
+
+  // Step 2: Collect deletes across all facility subcollections + other staff profiles + facilityCode
+  const ops: Array<(batch: WriteBatch) => void> = [];
+  const subcollections = [
+    'affiliations',
+    'children',
+    'reflections',
+    'staffNotes',
+    'secretEntries',
+    'secretAccessLogs',
+    'secretAccessGrants',
+    'notifications',
+    'staffReadStates',
+    'kioskSessions',
+  ] as const;
+
+  for (const colName of subcollections) {
+    const snap = await getDocs(collection(db, 'facilities', facilityId, colName));
+    for (const d of snap.docs) {
+      ops.push((b) => b.delete(d.ref));
+    }
+  }
+
+  const staffSnap = await getDocs(
+    collection(db, 'facilities', facilityId, 'staffMembers')
+  );
+  for (const d of staffSnap.docs) {
+    ops.push((b) => b.delete(d.ref));
+    if (d.id !== adminUid) {
+      ops.push((b) => b.delete(doc(db, 'userProfiles', d.id)));
+    }
+  }
+
+  if (facility.facilityCode) {
+    ops.push((b) => b.delete(doc(db, 'facilityCodes', facility.facilityCode)));
+  }
+
+  await commitOperations(ops);
+
+  // Step 3: Delete facility doc and admin userProfile together in one final atomic batch
+  const finalBatch = writeBatch(db);
+  finalBatch.delete(doc(db, 'facilities', facilityId));
+  finalBatch.delete(doc(db, 'userProfiles', adminUid));
+  await finalBatch.commit();
+}
+
 export async function writeRestoredDataToFirestore(params: {
   facilityId: string;
   staffUid: string;
@@ -620,7 +676,7 @@ export async function writeRestoredDataToFirestore(params: {
 }): Promise<void> {
   const { facilityId, staffUid, existingStaffMembers, restored } = params;
 
-  await resetFacilityDataInFirestore(facilityId, existingStaffMembers);
+  await clearFacilityContentForRestore(facilityId, existingStaffMembers);
 
   await migrateLegacyDataToFirestore({
     facilityId,
