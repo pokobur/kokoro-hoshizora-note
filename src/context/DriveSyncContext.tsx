@@ -444,7 +444,7 @@ export function DriveSyncProvider({ children: childrenNodes }: { children: React
     if (!isGoogleClientConfigured()) {
       setStatusNotice({
         type: 'warning',
-        text: 'Google Client IDが設定されていません。設定欄からClient IDを入力してください。',
+        text: 'Google Client IDが設定されていません。',
       });
       return;
     }

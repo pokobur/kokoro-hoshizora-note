@@ -1,8 +1,7 @@
 import { useMemo, useState } from 'react';
 import {
   DRIVE_FOLDER_NAME,
-  getEffectiveGoogleClientId,
-  setCustomGoogleClientId,
+  GOOGLE_CLIENT_ID,
 } from '../../config';
 import { useAppData } from '../../context/AppDataContext';
 import { useDriveSync } from '../../context/DriveSyncContext';
@@ -70,9 +69,6 @@ export function StaffSettingsScreen() {
 
   const [selectedChildId, setSelectedChildId] = useState<string>('all');
   const [exportSearchQuery, setExportSearchQuery] = useState('');
-  const [showClientIdConfig, setShowClientIdConfig] = useState(false);
-  const [clientIdInput, setClientIdInput] = useState(() => getEffectiveGoogleClientId());
-  const [clientIdSavedMessage, setClientIdSavedMessage] = useState<string | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<SettingsConfirmAction | null>(null);
 
   const trimmedExportQuery = exportSearchQuery.trim().toLowerCase();
@@ -190,12 +186,6 @@ export function StaffSettingsScreen() {
     setEditStaffPassword('');
     setSelectedStaffGroup(editStaffAffiliationId || 'none');
     setStaffNotice(`職員「${editStaffName.trim()}」の情報を更新しました。`);
-  };
-
-  const handleSaveClientId = (e: React.FormEvent) => {
-    e.preventDefault();
-    setCustomGoogleClientId(clientIdInput);
-    setClientIdSavedMessage('Google Client ID の設定を更新しました。');
   };
 
   const confirmDialogMeta = useMemo(() => {
@@ -339,52 +329,12 @@ export function StaffSettingsScreen() {
             </div>
           )}
 
-          <div>
-            <button
-              type="button"
-              className="btn-link-quiet"
-              onClick={() => setShowClientIdConfig((prev) => !prev)}
-            >
-              {showClientIdConfig
-                ? 'Google Client ID 設定をとじる'
-                : '施設独自の Google Client ID を設定・確認する'}
-            </button>
-
-            {showClientIdConfig && (
-              <form
-                onSubmit={handleSaveClientId}
-                style={{
-                  marginTop: '10px',
-                  padding: '16px',
-                  backgroundColor: 'var(--bg-page)',
-                  border: '1px solid var(--border-light)',
-                  borderRadius: '12px',
-                }}
-              >
-                <label className="field-label" htmlFor="google-client-id-input">
-                  OAuth 2.0 クライアント ID
-                </label>
-                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                  <input
-                    id="google-client-id-input"
-                    type="text"
-                    className="input-field"
-                    style={{ flex: '1 1 320px' }}
-                    value={clientIdInput}
-                    onChange={(e) => setClientIdInput(e.target.value)}
-                  />
-                  <button type="submit" className="btn btn-sm btn-outline">
-                    保存
-                  </button>
-                </div>
-                {clientIdSavedMessage && (
-                  <p className="text-muted" style={{ margin: '6px 0 0', fontSize: '0.82rem' }}>
-                    {clientIdSavedMessage}
-                  </p>
-                )}
-              </form>
-            )}
-          </div>
+          <p
+            className="text-muted"
+            style={{ margin: 0, fontSize: '0.8rem', wordBreak: 'break-all' }}
+          >
+            Google Client ID（設定済み）：{GOOGLE_CLIENT_ID}
+          </p>
         </section>
 
         {/* 2. Data Export */}
