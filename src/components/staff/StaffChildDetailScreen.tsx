@@ -115,11 +115,6 @@ export function StaffChildDetailScreen({
     [child.id, data.staffNotes]
   );
 
-  const childSecretEntries = useMemo(
-    () => data.secretEntries.filter((s) => s.childId === child.id),
-    [child.id, data.secretEntries]
-  );
-
   const latestReflectionTs = useMemo(
     () => getLatestReflectionTimestamp(childReflections),
     [childReflections]
@@ -710,7 +705,6 @@ export function StaffChildDetailScreen({
       {activeTab === 'secret' && (
         <SecretAccessPanel
           child={child}
-          secretEntries={childSecretEntries}
           accessLogs={data.secretAccessLogs}
           activeStaffName={activeStaffName}
         />

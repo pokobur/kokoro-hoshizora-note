@@ -1,6 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useAppData } from '../context/AppDataContext';
-import { ChildProfile } from '../types/models';
+import { formatFirebaseAuthError } from '../services/firebase';
+import { ChildProfile, PasscodeSymbolId } from '../types/models';
 import { getCurrentGradeLabel } from '../utils/gradeUtils';
 import { getAffiliationName } from '../utils/readState';
 import { BrandMark } from './common/BrandMark';
@@ -11,11 +12,45 @@ interface TopScreenProps {
 }
 
 export function TopScreen({ onEnterChild }: TopScreenProps) {
-  const { data } = useAppData();
+  const {
+    data,
+    authReady,
+    kioskFacility,
+    connectKioskFacility,
+    enterKioskChild,
+    disconnectKioskFacility,
+  } = useAppData();
+
   const [verifyingChild, setVerifyingChild] = useState<ChildProfile | null>(null);
   const [padOpenCount, setPadOpenCount] = useState(0);
   const [selectedAffiliationFilter, setSelectedAffiliationFilter] =
     useState<string>('all');
+
+  const [facilityCodeInput, setFacilityCodeInput] = useState('');
+  const [isConnecting, setIsConnecting] = useState(false);
+  const [connectError, setConnectError] = useState<string | null>(null);
+  const [childEnterError, setChildEnterError] = useState<string | null>(null);
+  const autoCodeAttemptedRef = useRef(false);
+
+  // Support opening child kiosk directly with ?code=XXXXXXXX
+  useEffect(() => {
+    if (!authReady || kioskFacility || autoCodeAttemptedRef.current) return;
+    const params = new URLSearchParams(window.location.search);
+    const codeParam = params.get('code');
+    if (codeParam && codeParam.trim().length > 0) {
+      autoCodeAttemptedRef.current = true;
+      setFacilityCodeInput(codeParam.trim());
+      setIsConnecting(true);
+      setConnectError(null);
+      void connectKioskFacility(codeParam)
+        .catch((err) => {
+          setConnectError(formatFirebaseAuthError(err));
+        })
+        .finally(() => {
+          setIsConnecting(false);
+        });
+    }
+  }, [authReady, connectKioskFacility, kioskFacility]);
 
   const hasUnaffiliatedChildren = useMemo(
     () =>
@@ -52,8 +87,36 @@ export function TopScreen({ onEnterChild }: TopScreenProps) {
   }, [data.affiliations, data.children, effectiveFilter]);
 
   const handleOpenChild = (child: ChildProfile) => {
+    setChildEnterError(null);
     setPadOpenCount((c) => c + 1);
     setVerifyingChild(child);
+  };
+
+  const handleConnectFacility = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!facilityCodeInput.trim()) return;
+    setConnectError(null);
+    setIsConnecting(true);
+    try {
+      await connectKioskFacility(facilityCodeInput);
+    } catch (err) {
+      setConnectError(formatFirebaseAuthError(err));
+    } finally {
+      setIsConnecting(false);
+    }
+  };
+
+  const handleVerifyChildPasscode = async (entered: PasscodeSymbolId[]) => {
+    if (!verifyingChild) return;
+    setChildEnterError(null);
+    try {
+      await enterKioskChild(verifyingChild.id, entered);
+      const targetId = verifyingChild.id;
+      setVerifyingChild(null);
+      onEnterChild(targetId);
+    } catch (err) {
+      setChildEnterError(formatFirebaseAuthError(err));
+    }
   };
 
   return (
@@ -89,23 +152,101 @@ export function TopScreen({ onEnterChild }: TopScreenProps) {
           </p>
         </header>
 
-        {verifyingChild ? (
+        {!authReady ? (
+          <section
+            className="card-panel"
+            style={{ maxWidth: '480px', margin: '0 auto', textAlign: 'center' }}
+          >
+            <p className="text-muted" style={{ margin: 0 }}>
+              接続の準備をしています…
+            </p>
+          </section>
+        ) : !kioskFacility ? (
+          <section
+            className="card-panel-accent"
+            style={{ maxWidth: '480px', margin: '0 auto' }}
+          >
+            <h2 className="heading-section">施設の接続設定</h2>
+            <p className="text-muted" style={{ marginTop: 0, marginBottom: '16px' }}>
+              この共有端末でこどもの画面を開くため、職員が設定画面で確認した8桁の施設コードを入力してください。
+            </p>
+
+            <form
+              onSubmit={(e) => void handleConnectFacility(e)}
+              style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}
+            >
+              <div>
+                <label className="field-label" htmlFor="kiosk-facility-code">
+                  施設コード
+                </label>
+                <input
+                  id="kiosk-facility-code"
+                  type="text"
+                  className="input-field"
+                  placeholder="例：ABCD1234"
+                  value={facilityCodeInput}
+                  onChange={(e) => {
+                    setFacilityCodeInput(e.target.value);
+                    setConnectError(null);
+                  }}
+                  style={{ letterSpacing: '0.08em', textTransform: 'uppercase' }}
+                  required
+                />
+              </div>
+
+              {connectError && (
+                <div
+                  className="notice-box"
+                  style={{
+                    borderColor: '#d9c5be',
+                    backgroundColor: '#faf3f0',
+                    color: '#7f4c3f',
+                    fontSize: '0.88rem',
+                  }}
+                >
+                  {connectError}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={isConnecting || !facilityCodeInput.trim()}
+              >
+                {isConnecting ? '接続中…' : 'この端末を施設につなぐ'}
+              </button>
+            </form>
+          </section>
+        ) : verifyingChild ? (
           <div
             className="card-panel-accent"
             style={{ maxWidth: '480px', margin: '0 auto 36px' }}
           >
+            {childEnterError && (
+              <div
+                className="notice-box"
+                style={{
+                  borderColor: '#d9c5be',
+                  backgroundColor: '#faf3f0',
+                  color: '#7f4c3f',
+                  fontSize: '0.88rem',
+                  marginBottom: '14px',
+                }}
+              >
+                {childEnterError}
+              </div>
+            )}
             <PasscodePad
               key={`${verifyingChild.id}-${padOpenCount}`}
               mode="verify"
               expectedPasscode={verifyingChild.passcode}
               title={`${verifyingChild.name} さんのノートをひらく`}
               description="自分の絵の合言葉を3つえらんでください"
-              onSuccess={() => {
-                const targetId = verifyingChild.id;
+              onSuccess={(entered) => void handleVerifyChildPasscode(entered)}
+              onCancel={() => {
+                setChildEnterError(null);
                 setVerifyingChild(null);
-                onEnterChild(targetId);
               }}
-              onCancel={() => setVerifyingChild(null)}
             />
           </div>
         ) : (
@@ -113,7 +254,24 @@ export function TopScreen({ onEnterChild }: TopScreenProps) {
             className="card-panel"
             style={{ maxWidth: '560px', margin: '0 auto' }}
           >
-            <h2 className="heading-section">こどもログイン</h2>
+            <div
+              style={{
+                display: 'flex',
+                flexWrap: 'wrap',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: '8px',
+                marginBottom: '12px',
+              }}
+            >
+              <h2 className="heading-section" style={{ margin: 0 }}>
+                こどもログイン
+              </h2>
+              <span className="fact-pill" style={{ fontSize: '0.78rem' }}>
+                {kioskFacility.facilityName}
+              </span>
+            </div>
+
             <p className="text-muted" style={{ marginTop: 0, marginBottom: '16px' }}>
               所属や自分の名前をえらび、絵の合言葉で自分の記録だけをひらきます。
             </p>
@@ -230,6 +388,28 @@ export function TopScreen({ onEnterChild }: TopScreenProps) {
                 })}
               </div>
             )}
+
+            <div
+              style={{
+                marginTop: '20px',
+                paddingTop: '12px',
+                borderTop: '1px solid var(--border-light)',
+                display: 'flex',
+                justifyContent: 'flex-end',
+              }}
+            >
+              <button
+                type="button"
+                className="btn-link-quiet"
+                style={{ fontSize: '0.8rem' }}
+                onClick={() => {
+                  setVerifyingChild(null);
+                  void disconnectKioskFacility();
+                }}
+              >
+                施設の接続を解除
+              </button>
+            </div>
           </section>
         )}
       </div>

@@ -6,7 +6,8 @@ import {
 import { useAppData } from '../../context/AppDataContext';
 import { useDriveSync } from '../../context/DriveSyncContext';
 import { formatPasscodeLabels } from '../../data/options';
-import { Affiliation, StaffMember } from '../../types/models';
+import { formatFirebaseAuthError } from '../../services/firebase';
+import { Affiliation, StaffMember, StaffRole } from '../../types/models';
 import { formatDateTimeJa } from '../../utils/dateUtils';
 import {
   exportChildrenJson,
@@ -25,13 +26,20 @@ type SettingsConfirmAction =
 export function StaffSettingsScreen() {
   const {
     data,
+    facility,
+    currentStaff,
+    legacyLocalData,
     addAffiliation,
     removeAffiliation,
     addStaffMember,
     updateStaffMember,
+    sendStaffPasswordResetEmail,
     removeStaffMember,
     resetAllDataEmpty,
+    migrateLegacyLocalStorage,
   } = useAppData();
+
+  const isAdmin = currentStaff?.role === 'admin';
 
   const {
     isConnected,
@@ -57,15 +65,23 @@ export function StaffSettingsScreen() {
     () => data.affiliations[0]?.id ?? 'none'
   );
   const [newStaffName, setNewStaffName] = useState('');
+  const [newStaffEmail, setNewStaffEmail] = useState('');
   const [newStaffAffiliationId, setNewStaffAffiliationId] = useState('');
+  const [newStaffRole, setNewStaffRole] = useState<StaffRole>('staff');
   const [newStaffPassword, setNewStaffPassword] = useState('');
+  const [isAddingStaff, setIsAddingStaff] = useState(false);
 
   // Editing an existing staff member
   const [editingStaffId, setEditingStaffId] = useState<string | null>(null);
   const [editStaffName, setEditStaffName] = useState('');
   const [editStaffAffiliationId, setEditStaffAffiliationId] = useState('');
-  const [editStaffPassword, setEditStaffPassword] = useState('');
+  const [editStaffRole, setEditStaffRole] = useState<StaffRole>('staff');
   const [staffNotice, setStaffNotice] = useState<string | null>(null);
+  const [staffError, setStaffError] = useState<string | null>(null);
+
+  const [facilityCopiedNotice, setFacilityCopiedNotice] = useState<string | null>(null);
+  const [isMigratingLegacy, setIsMigratingLegacy] = useState(false);
+  const [legacyMigrationNotice, setLegacyMigrationNotice] = useState<string | null>(null);
 
   const [selectedChildId, setSelectedChildId] = useState<string>('all');
   const [exportSearchQuery, setExportSearchQuery] = useState('');
@@ -148,15 +164,34 @@ export function StaffSettingsScreen() {
     setNewAffiliationName('');
   };
 
-  const handleAddStaff = (e: React.FormEvent) => {
+  const handleAddStaff = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newStaffName.trim() || !newStaffPassword.trim()) return;
-    addStaffMember(newStaffName, newStaffPassword, newStaffAffiliationId || undefined);
-    setSelectedStaffGroup(newStaffAffiliationId || 'none');
-    setNewStaffName('');
-    setNewStaffPassword('');
-    setNewStaffAffiliationId('');
-    setStaffNotice('新しい職員アカウントを追加しました。');
+    if (!newStaffName.trim() || !newStaffEmail.trim() || newStaffPassword.length < 6) {
+      return;
+    }
+    setStaffError(null);
+    setStaffNotice(null);
+    setIsAddingStaff(true);
+    try {
+      await addStaffMember(
+        newStaffName,
+        newStaffEmail,
+        newStaffPassword,
+        newStaffAffiliationId || undefined,
+        newStaffRole
+      );
+      setSelectedStaffGroup(newStaffAffiliationId || 'none');
+      setNewStaffName('');
+      setNewStaffEmail('');
+      setNewStaffPassword('');
+      setNewStaffAffiliationId('');
+      setNewStaffRole('staff');
+      setStaffNotice('新しい職員アカウントを追加しました。');
+    } catch (err) {
+      setStaffError(formatFirebaseAuthError(err));
+    } finally {
+      setIsAddingStaff(false);
+    }
   };
 
   const startEditingStaff = (member: StaffMember) => {
@@ -171,21 +206,60 @@ export function StaffSettingsScreen() {
         ? member.affiliationId
         : ''
     );
-    setEditStaffPassword('');
+    setEditStaffRole(member.role ?? 'staff');
     setStaffNotice(null);
+    setStaffError(null);
   };
 
-  const handleSaveStaffEdit = (memberId: string) => {
+  const handleSaveStaffEdit = async (memberId: string) => {
     if (!editStaffName.trim()) return;
-    updateStaffMember(memberId, {
-      name: editStaffName,
-      affiliationId: editStaffAffiliationId || undefined,
-      password: editStaffPassword,
-    });
-    setEditingStaffId(null);
-    setEditStaffPassword('');
-    setSelectedStaffGroup(editStaffAffiliationId || 'none');
-    setStaffNotice(`職員「${editStaffName.trim()}」の情報を更新しました。`);
+    setStaffError(null);
+    try {
+      await updateStaffMember(memberId, {
+        name: editStaffName,
+        affiliationId: editStaffAffiliationId || undefined,
+        role: editStaffRole,
+      });
+      setEditingStaffId(null);
+      setSelectedStaffGroup(editStaffAffiliationId || 'none');
+      setStaffNotice(`職員「${editStaffName.trim()}」の情報を更新しました。`);
+    } catch (err) {
+      setStaffError(formatFirebaseAuthError(err));
+    }
+  };
+
+  const handleSendPasswordReset = async (email: string) => {
+    setStaffError(null);
+    try {
+      await sendStaffPasswordResetEmail(email);
+      setStaffNotice(`${email} 宛てにパスワード再設定メールを送信しました。`);
+    } catch (err) {
+      setStaffError(formatFirebaseAuthError(err));
+    }
+  };
+
+  const handleCopyText = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setFacilityCopiedNotice(`${label}をコピーしました。`);
+    } catch {
+      setFacilityCopiedNotice(`${label}のコピーに失敗しました。手動で選択してコピーしてください。`);
+    }
+  };
+
+  const handleMigrateLegacy = async () => {
+    setIsMigratingLegacy(true);
+    setLegacyMigrationNotice(null);
+    try {
+      const result = await migrateLegacyLocalStorage();
+      setLegacyMigrationNotice(
+        `旧データの移行が完了しました（こども ${result.children}名・こどもの記録 ${result.reflections}件・育成記録 ${result.staffNotes}件）。端末内の旧データは削除しました。`
+      );
+    } catch (err) {
+      setLegacyMigrationNotice(formatFirebaseAuthError(err));
+    } finally {
+      setIsMigratingLegacy(false);
+    }
   };
 
   const confirmDialogMeta = useMemo(() => {
@@ -211,7 +285,7 @@ export function StaffSettingsScreen() {
     };
   }, [pendingConfirm]);
 
-  const handleExecuteConfirm = () => {
+  const handleExecuteConfirm = async () => {
     if (!pendingConfirm) return;
     if (pendingConfirm.type === 'affiliation') {
       removeAffiliation(pendingConfirm.affiliation.id);
@@ -219,13 +293,22 @@ export function StaffSettingsScreen() {
         `所属「${pendingConfirm.affiliation.name}」を削除しました（該当のこどもと職員は「未所属」になりました）。`
       );
     } else if (pendingConfirm.type === 'staff') {
-      removeStaffMember(pendingConfirm.member.id);
-      setStaffNotice(`職員「${pendingConfirm.member.name}」を削除しました。`);
+      try {
+        await removeStaffMember(pendingConfirm.member.id);
+        setStaffNotice(`職員「${pendingConfirm.member.name}」を削除しました。`);
+      } catch (err) {
+        setStaffError(formatFirebaseAuthError(err));
+      }
     } else if (pendingConfirm.type === 'clear-all') {
-      resetAllDataEmpty();
+      await resetAllDataEmpty();
     }
     setPendingConfirm(null);
   };
+
+  const kioskShareUrl =
+    facility && typeof window !== 'undefined'
+      ? `${window.location.origin}/?code=${facility.facilityCode}`
+      : '';
 
   return (
     <div className="container">
@@ -234,15 +317,131 @@ export function StaffSettingsScreen() {
       </h1>
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: '22px' }}>
-        {/* 1. Google Drive Sync */}
-        <section className="card-panel-accent">
-          <h2 className="heading-section">施設のGoogleドライブ連携</h2>
+        {/* Facility Code & Shared Kiosk Link */}
+        {facility && (
+          <section className="card-panel-accent">
+            <h2 className="heading-section">施設情報・共有端末用コード</h2>
+            <p className="text-muted" style={{ marginTop: 0 }}>
+              こどもの共有端末で初期設定をする際に、以下の施設コード（または専用URL）を使います。
+            </p>
+
+            <div
+              className="notice-box"
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '10px',
+              }}
+            >
+              <div>
+                施設名：<strong>{facility.name}</strong>
+              </div>
+              <div
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  gap: '10px',
+                }}
+              >
+                <span>
+                  施設コード：
+                  <strong
+                    className="num-tabular"
+                    style={{ fontSize: '1.05rem', letterSpacing: '0.08em' }}
+                  >
+                    {facility.facilityCode}
+                  </strong>
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-outline"
+                  onClick={() =>
+                    void handleCopyText(facility.facilityCode, '施設コード')
+                  }
+                >
+                  コードをコピー
+                </button>
+              </div>
+              {kioskShareUrl && (
+                <div
+                  style={{
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    alignItems: 'center',
+                    gap: '10px',
+                  }}
+                >
+                  <span
+                    className="text-muted"
+                    style={{ fontSize: '0.82rem', wordBreak: 'break-all' }}
+                  >
+                    こども用URL：{kioskShareUrl}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-soft"
+                    onClick={() => void handleCopyText(kioskShareUrl, 'こども用URL')}
+                  >
+                    URLをコピー
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {facilityCopiedNotice && (
+              <p className="text-muted" style={{ margin: '8px 0 0', fontSize: '0.82rem' }}>
+                {facilityCopiedNotice}
+              </p>
+            )}
+          </section>
+        )}
+
+        {/* Legacy localStorage Migration */}
+        {(legacyLocalData || legacyMigrationNotice) && (
+          <section className="card-panel">
+            <h2 className="heading-section">旧データ（端末内）のFirestore移行</h2>
+            {legacyLocalData ? (
+              <>
+                <p className="text-muted" style={{ marginTop: 0 }}>
+                  このブラウザに以前のバージョンで保存されていたデータが見つかりました。現在の施設へ取り込んだあと、端末内の旧データは消去されます。
+                </p>
+                <div className="notice-box" style={{ marginBottom: '12px' }}>
+                  対象データ：こども {legacyLocalData.children.length}名 ／ こどもの記録{' '}
+                  {legacyLocalData.reflections.length}件 ／ 育成記録{' '}
+                  {legacyLocalData.staffNotes.length}件
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={isMigratingLegacy}
+                  onClick={() => void handleMigrateLegacy()}
+                >
+                  {isMigratingLegacy
+                    ? '移行中…'
+                    : '旧データをFirestoreへ移行する'}
+                </button>
+              </>
+            ) : null}
+            {legacyMigrationNotice && (
+              <div
+                className="notice-box notice-box-green"
+                style={{ marginTop: legacyLocalData ? '12px' : 0 }}
+              >
+                {legacyMigrationNotice}
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* 1. Google Drive Manual Backup */}
+        <section className="card-panel">
+          <h2 className="heading-section">
+            施設のGoogleドライブ連携（手動バックアップ）
+          </h2>
           <p className="text-muted" style={{ marginTop: 0 }}>
-            施設のGoogleアカウントで連携すると、Googleドライブ内に専用フォルダ「{DRIVE_FOLDER_NAME}
-            」を作成し、JSONファイルとして自動保存します。端末が変わってもデータを引き継げます。
-          </p>
-          <p className="text-muted" style={{ marginTop: 0, fontSize: '0.84rem' }}>
-            連携前やオフライン時はこの端末のブラウザ（localStorage）に保持し、連携・オンライン復帰後に同期します。Googleドライブ保存以外の外部送信は行いません。
+            通常の記録はリアルタイムでクラウド（Firestore）へ保存されます。Googleドライブ連携を使うと、施設のGoogleドライブ内に専用フォルダ「
+            {DRIVE_FOLDER_NAME}」を作成し、JSONファイルとして手動バックアップと復元ができます。
           </p>
 
           <div
@@ -260,12 +459,12 @@ export function StaffSettingsScreen() {
               <div>
                 状態：
                 <strong>
-                  {isConnected ? 'Googleドライブ連携中' : '未連携（端末内に保存中）'}
+                  {isConnected ? 'Googleドライブ連携中' : '未連携（クラウド保存中）'}
                 </strong>
-                {hasPendingSync ? ' ／ 未同期の変更あり' : ''}
+                {hasPendingSync ? ' ／ バックアップ未同期あり' : ''}
               </div>
               <div className="text-muted" style={{ fontSize: '0.82rem', marginTop: '2px' }}>
-                最終同期：{lastBackupAt ? formatDateTimeJa(lastBackupAt) : 'まだ同期していません'}
+                最終バックアップ：{lastBackupAt ? formatDateTimeJa(lastBackupAt) : 'まだ実行していません'}
               </div>
             </div>
 
@@ -281,7 +480,7 @@ export function StaffSettingsScreen() {
                   : isSyncing
                     ? '同期中…'
                     : isConnected
-                      ? '今すぐ同期する'
+                      ? '今すぐ手動同期する'
                       : 'Googleドライブと連携・同期'}
               </button>
               <button
@@ -624,6 +823,20 @@ export function StaffSettingsScreen() {
             </div>
           )}
 
+          {staffError && (
+            <div
+              className="notice-box"
+              style={{
+                marginBottom: '14px',
+                borderColor: '#d9c5be',
+                backgroundColor: '#faf3f0',
+                color: '#7f4c3f',
+              }}
+            >
+              {staffError}
+            </div>
+          )}
+
           {/* Affiliation Group Tabs */}
           <div style={{ marginBottom: '14px' }}>
             <div
@@ -695,33 +908,46 @@ export function StaffSettingsScreen() {
                         gap: '10px',
                       }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
                         <span style={{ fontWeight: 600 }}>{member.name}</span>
+                        {member.email && (
+                          <span className="text-muted" style={{ fontSize: '0.8rem' }}>
+                            {member.email}
+                          </span>
+                        )}
+                        <span className="fact-pill" style={{ fontSize: '0.76rem' }}>
+                          {member.role === 'admin' ? '管理者' : '一般職員'}
+                        </span>
                         <span className="fact-pill" style={{ fontSize: '0.76rem' }}>
                           {memberAffName}
                         </span>
                       </div>
-                      <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-outline"
-                          onClick={() => startEditingStaff(member)}
-                        >
-                          {isEditing ? 'とじる' : '編集'}
-                        </button>
-                        {data.staffMembers.length > 1 && (
+                      {isAdmin && (
+                        <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
                           <button
                             type="button"
-                            className="btn-link-quiet"
-                            onClick={() => setPendingConfirm({ type: 'staff', member })}
+                            className="btn btn-sm btn-outline"
+                            onClick={() => startEditingStaff(member)}
                           >
-                            削除
+                            {isEditing ? 'とじる' : '編集'}
                           </button>
-                        )}
-                      </div>
+                          {data.staffMembers.length > 1 &&
+                            member.id !== currentStaff?.id && (
+                              <button
+                                type="button"
+                                className="btn-link-quiet"
+                                onClick={() =>
+                                  setPendingConfirm({ type: 'staff', member })
+                                }
+                              >
+                                削除
+                              </button>
+                            )}
+                        </div>
+                      )}
                     </div>
 
-                    {isEditing && (
+                    {isEditing && isAdmin && (
                       <div
                         style={{
                           display: 'flex',
@@ -771,22 +997,45 @@ export function StaffSettingsScreen() {
                           </div>
                         </div>
 
-                        <div>
-                          <label
-                            className="field-label"
-                            htmlFor={`edit-staff-pw-${member.id}`}
-                          >
-                            新しいパスワード（変更する場合のみ入力）
-                          </label>
-                          <input
-                            id={`edit-staff-pw-${member.id}`}
-                            type="password"
-                            className="input-field"
-                            style={{ maxWidth: '300px' }}
-                            placeholder="変更しない場合は空欄"
-                            value={editStaffPassword}
-                            onChange={(e) => setEditStaffPassword(e.target.value)}
-                          />
+                        <div className="grid-2">
+                          <div>
+                            <label
+                              className="field-label"
+                              htmlFor={`edit-staff-role-${member.id}`}
+                            >
+                              権限
+                            </label>
+                            <select
+                              id={`edit-staff-role-${member.id}`}
+                              className="select-field"
+                              value={editStaffRole}
+                              onChange={(e) =>
+                                setEditStaffRole(e.target.value as StaffRole)
+                              }
+                              disabled={member.id === currentStaff?.id}
+                            >
+                              <option value="staff">一般職員</option>
+                              <option value="admin">管理者</option>
+                            </select>
+                          </div>
+                          {member.email && (
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'flex-end',
+                              }}
+                            >
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-soft"
+                                onClick={() =>
+                                  void handleSendPasswordReset(member.email!)
+                                }
+                              >
+                                パスワード再設定メールを送信
+                              </button>
+                            </div>
+                          )}
                         </div>
 
                         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
@@ -801,7 +1050,7 @@ export function StaffSettingsScreen() {
                             type="button"
                             className="btn btn-sm btn-primary"
                             disabled={!editStaffName.trim()}
-                            onClick={() => handleSaveStaffEdit(member.id)}
+                            onClick={() => void handleSaveStaffEdit(member.id)}
                           >
                             変更を保存
                           </button>
@@ -816,58 +1065,90 @@ export function StaffSettingsScreen() {
 
           <hr className="hairline-divider" style={{ margin: '14px 0' }} />
 
-          <div className="field-label" style={{ marginBottom: '10px' }}>
-            新しい職員を追加
-          </div>
-          <form
-            onSubmit={handleAddStaff}
-            style={{
-              display: 'flex',
-              flexWrap: 'wrap',
-              gap: '8px',
-              alignItems: 'center',
-            }}
-          >
-            <input
-              type="text"
-              aria-label="新しい職員名"
-              className="input-field"
-              style={{ flex: '1 1 160px', maxWidth: '210px' }}
-              placeholder="新しい職員名"
-              value={newStaffName}
-              onChange={(e) => setNewStaffName(e.target.value)}
-            />
-            <select
-              aria-label="新しい職員の所属"
-              className="select-field"
-              style={{ width: 'auto', minWidth: '150px' }}
-              value={newStaffAffiliationId}
-              onChange={(e) => setNewStaffAffiliationId(e.target.value)}
-            >
-              <option value="">未所属</option>
-              {data.affiliations.map((aff) => (
-                <option key={aff.id} value={aff.id}>
-                  {aff.name}
-                </option>
-              ))}
-            </select>
-            <input
-              type="password"
-              aria-label="新しい職員の初期パスワード"
-              className="input-field"
-              style={{ flex: '1 1 150px', maxWidth: '190px' }}
-              placeholder="初期パスワード"
-              value={newStaffPassword}
-              onChange={(e) => setNewStaffPassword(e.target.value)}
-            />
-            <button
-              type="submit"
-              className="btn btn-sm btn-soft"
-              disabled={!newStaffName.trim() || !newStaffPassword.trim()}
-            >
-              職員を追加
-            </button>
-          </form>
+          {isAdmin ? (
+            <>
+              <div className="field-label" style={{ marginBottom: '10px' }}>
+                新しい職員を追加
+              </div>
+              <form
+                onSubmit={(e) => void handleAddStaff(e)}
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  gap: '8px',
+                  alignItems: 'center',
+                }}
+              >
+                <input
+                  type="text"
+                  aria-label="新しい職員名"
+                  className="input-field"
+                  style={{ flex: '1 1 140px', maxWidth: '180px' }}
+                  placeholder="職員名"
+                  value={newStaffName}
+                  onChange={(e) => setNewStaffName(e.target.value)}
+                />
+                <input
+                  type="email"
+                  aria-label="新しい職員のメールアドレス"
+                  className="input-field"
+                  style={{ flex: '1 1 190px', maxWidth: '240px' }}
+                  placeholder="メールアドレス"
+                  value={newStaffEmail}
+                  onChange={(e) => setNewStaffEmail(e.target.value)}
+                />
+                <select
+                  aria-label="新しい職員の所属"
+                  className="select-field"
+                  style={{ width: 'auto', minWidth: '130px' }}
+                  value={newStaffAffiliationId}
+                  onChange={(e) => setNewStaffAffiliationId(e.target.value)}
+                >
+                  <option value="">未所属</option>
+                  {data.affiliations.map((aff) => (
+                    <option key={aff.id} value={aff.id}>
+                      {aff.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label="新しい職員の権限"
+                  className="select-field"
+                  style={{ width: 'auto', minWidth: '110px' }}
+                  value={newStaffRole}
+                  onChange={(e) => setNewStaffRole(e.target.value as StaffRole)}
+                >
+                  <option value="staff">一般職員</option>
+                  <option value="admin">管理者</option>
+                </select>
+                <input
+                  type="password"
+                  aria-label="新しい職員の初期パスワード"
+                  className="input-field"
+                  style={{ flex: '1 1 150px', maxWidth: '180px' }}
+                  placeholder="パスワード（6文字以上）"
+                  value={newStaffPassword}
+                  onChange={(e) => setNewStaffPassword(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  className="btn btn-sm btn-soft"
+                  disabled={
+                    isAddingStaff ||
+                    !newStaffName.trim() ||
+                    !newStaffEmail.trim() ||
+                    newStaffPassword.length < 6
+                  }
+                >
+                  {isAddingStaff ? '追加中…' : '職員を追加'}
+                </button>
+              </form>
+            </>
+          ) : (
+            <p className="text-muted" style={{ margin: 0, fontSize: '0.84rem' }}>
+              職員の追加・権限変更・削除は管理者アカウントで行えます。
+            </p>
+          )}
         </section>
 
         {/* 6. Facility-wide Secret Pocket Access Audit Log */}

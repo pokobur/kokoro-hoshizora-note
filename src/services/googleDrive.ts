@@ -537,6 +537,12 @@ function validateChildProfile(raw: unknown): ChildProfile | null {
     typeof raw.affiliationId === 'string' && raw.affiliationId.length > 0
       ? raw.affiliationId
       : undefined;
+  const secretEntryCount =
+    typeof raw.secretEntryCount === 'number' &&
+    Number.isInteger(raw.secretEntryCount) &&
+    raw.secretEntryCount >= 0
+      ? raw.secretEntryCount
+      : undefined;
 
   return {
     id: raw.id,
@@ -545,6 +551,7 @@ function validateChildProfile(raw: unknown): ChildProfile | null {
     ...(preschoolAge !== undefined ? { preschoolAge } : {}),
     ...(gradeBaseFiscalYear !== undefined ? { gradeBaseFiscalYear } : {}),
     ...(affiliationId !== undefined ? { affiliationId } : {}),
+    ...(secretEntryCount !== undefined ? { secretEntryCount } : {}),
     passcode: raw.passcode as PasscodeSymbolId[],
     customFeelings: raw.customFeelings,
     createdAt: raw.createdAt,
@@ -756,6 +763,9 @@ function validateSecretAccessLog(raw: unknown): SecretAccessLog | null {
     id: raw.id,
     childId: raw.childId,
     childName: raw.childName,
+    ...(typeof raw.staffUid === 'string' && raw.staffUid.length > 0
+      ? { staffUid: raw.staffUid }
+      : {}),
     staffName: raw.staffName,
     reason: raw.reason,
     accessedAt: raw.accessedAt,
@@ -769,16 +779,30 @@ function validateStaffMember(raw: unknown): StaffMember | null {
     return null;
   }
   const password =
-    typeof raw.password === 'string' && raw.password.length > 0 ? raw.password : '1234';
+    typeof raw.password === 'string' && raw.password.length > 0
+      ? raw.password
+      : undefined;
   const affiliationId =
     typeof raw.affiliationId === 'string' && raw.affiliationId.length > 0
       ? raw.affiliationId
       : undefined;
+  const uid =
+    typeof raw.uid === 'string' && raw.uid.length > 0 ? raw.uid : undefined;
+  const email =
+    typeof raw.email === 'string' && raw.email.length > 0 ? raw.email : undefined;
+  const role =
+    raw.role === 'admin' || raw.role === 'staff' ? raw.role : undefined;
+  const createdAt =
+    typeof raw.createdAt === 'string' ? raw.createdAt : undefined;
   return {
     id: raw.id,
     name: raw.name,
-    password,
+    ...(uid !== undefined ? { uid } : {}),
+    ...(email !== undefined ? { email } : {}),
+    ...(role !== undefined ? { role } : {}),
+    ...(password !== undefined ? { password } : {}),
     ...(affiliationId !== undefined ? { affiliationId } : {}),
+    ...(createdAt !== undefined ? { createdAt } : {}),
   };
 }
 

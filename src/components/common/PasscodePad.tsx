@@ -13,7 +13,7 @@ interface PasscodePadProps {
   title?: string;
   description?: string;
   submitLabel?: string;
-  onSuccess?: () => void;
+  onSuccess?: (entered: PasscodeSymbolId[]) => void;
   onSelectComplete?: (passcode: PasscodeSymbolId[]) => void;
   onCancel?: () => void;
 }
@@ -61,7 +61,7 @@ export function PasscodePad({
         next.every((val, idx) => val === expectedPasscode[idx]);
 
       if (matched) {
-        onSuccess?.();
+        onSuccess?.(next);
       } else {
         setErrorMessage('合言葉が一致しませんでした。もう一度えらんでください。');
         window.setTimeout(() => {

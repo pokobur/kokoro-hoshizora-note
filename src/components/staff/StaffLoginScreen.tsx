@@ -1,61 +1,40 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useAppData } from '../../context/AppDataContext';
-import { useDriveSync } from '../../context/DriveSyncContext';
-import { StaffMember } from '../../types/models';
-import { getAffiliationName } from '../../utils/readState';
+import { formatFirebaseAuthError } from '../../services/firebase';
 import { BrandMark } from '../common/BrandMark';
 
-interface StaffLoginScreenProps {
-  onAuthenticated: (member: StaffMember) => void;
-}
+type AuthMode = 'login' | 'register';
 
-export function StaffLoginScreen({ onAuthenticated }: StaffLoginScreenProps) {
-  const { data, addStaffMember } = useAppData();
-  const { isConnected, hasPendingSync } = useDriveSync();
+export function StaffLoginScreen() {
+  const { authReady, loginStaff, registerFacilityAndAdmin } = useAppData();
 
-  const [selectedStaffId, setSelectedStaffId] = useState<string>(
-    () => data.staffMembers[0]?.id ?? ''
-  );
+  const [mode, setMode] = useState<AuthMode>('login');
+  const [facilityName, setFacilityName] = useState('');
+  const [staffName, setStaffName] = useState('');
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  // Initial setup form when no staff members exist yet
-  const [initName, setInitName] = useState('');
-  const [initPassword, setInitPassword] = useState('');
-
-  useEffect(() => {
-    if (
-      data.staffMembers.length > 0 &&
-      !data.staffMembers.some((m) => m.id === selectedStaffId)
-    ) {
-      setSelectedStaffId(data.staffMembers[0].id);
-    }
-  }, [data.staffMembers, selectedStaffId]);
-
-  const handleSubmitLogin = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage(null);
-    const member = data.staffMembers.find((m) => m.id === selectedStaffId);
-    if (!member) {
-      setErrorMessage('職員を選択してください。');
-      return;
-    }
-    if (member.password !== password) {
-      setErrorMessage('パスワードが一致しませんでした。');
-      return;
-    }
-    setPassword('');
-    onAuthenticated(member);
-  };
-
-  const handleInitialRegister = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!initName.trim() || !initPassword.trim()) return;
-    const created = addStaffMember(initName, initPassword);
-    if (created) {
-      setInitName('');
-      setInitPassword('');
-      onAuthenticated(created);
+    setIsSubmitting(true);
+    try {
+      if (mode === 'register') {
+        if (!facilityName.trim() || !staffName.trim()) {
+          setErrorMessage('施設名と職員名を入力してください。');
+          return;
+        }
+        await registerFacilityAndAdmin(facilityName, staffName, email, password);
+      } else {
+        await loginStaff(email, password);
+      }
+      setPassword('');
+    } catch (err) {
+      setErrorMessage(formatFirebaseAuthError(err));
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -89,92 +68,70 @@ export function StaffLoginScreen({ onAuthenticated }: StaffLoginScreenProps) {
           className="card-panel-accent"
           style={{ maxWidth: '460px', margin: '0 auto' }}
         >
-          {data.staffMembers.length === 0 ? (
-            <>
-              <h2 className="heading-section">最初の職員を登録</h2>
-              <p className="text-muted" style={{ marginTop: 0, marginBottom: '18px' }}>
-                まだ職員アカウントが登録されていません。はじめに職員名とパスワードを登録してください。
-              </p>
+          {/* Mode switch */}
+          <div
+            style={{
+              display: 'flex',
+              gap: '8px',
+              marginBottom: '20px',
+              paddingBottom: '12px',
+              borderBottom: '1px solid var(--border-light)',
+            }}
+          >
+            <button
+              type="button"
+              className={`btn btn-sm ${mode === 'login' ? 'btn-primary' : 'btn-outline'}`}
+              onClick={() => {
+                setMode('login');
+                setErrorMessage(null);
+              }}
+            >
+              ログイン
+            </button>
+            <button
+              type="button"
+              className={`btn btn-sm ${mode === 'register' ? 'btn-primary' : 'btn-outline'}`}
+              onClick={() => {
+                setMode('register');
+                setErrorMessage(null);
+              }}
+            >
+              新規登録（施設を作成）
+            </button>
+          </div>
 
-              <form
-                onSubmit={handleInitialRegister}
-                style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}
-              >
-                <div>
-                  <label className="field-label" htmlFor="init-staff-name">
-                    職員名
-                  </label>
-                  <input
-                    id="init-staff-name"
-                    type="text"
-                    className="input-field"
-                    placeholder="例：山田 太郎"
-                    value={initName}
-                    onChange={(e) => setInitName(e.target.value)}
-                    required
-                  />
-                </div>
-
-                <div>
-                  <label className="field-label" htmlFor="init-staff-password">
-                    パスワード
-                  </label>
-                  <input
-                    id="init-staff-password"
-                    type="password"
-                    className="input-field"
-                    placeholder="パスワードを設定"
-                    value={initPassword}
-                    onChange={(e) => setInitPassword(e.target.value)}
-                    required
-                  />
-                </div>
-
-                <button
-                  type="submit"
-                  className="btn btn-primary"
-                  disabled={!initName.trim() || !initPassword.trim()}
-                >
-                  登録してログイン
-                </button>
-              </form>
-            </>
-          ) : (
+          {!authReady ? (
+            <p className="text-muted" style={{ margin: 0 }}>
+              認証状態を確認しています…
+            </p>
+          ) : mode === 'login' ? (
             <>
               <h2 className="heading-section">職員ログイン</h2>
               <p className="text-muted" style={{ marginTop: 0, marginBottom: '18px' }}>
-                職員名を選び、パスワードを入力してログインしてください。
+                登録済みのメールアドレスとパスワードを入力してログインしてください。
               </p>
 
               <form
-                onSubmit={handleSubmitLogin}
+                onSubmit={(e) => void handleSubmit(e)}
                 style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}
               >
                 <div>
-                  <label className="field-label" htmlFor="staff-login-select">
-                    職員名
+                  <label className="field-label" htmlFor="staff-login-email">
+                    メールアドレス
                   </label>
-                  <select
-                    id="staff-login-select"
-                    className="select-field"
-                    value={selectedStaffId}
+                  <input
+                    id="staff-login-email"
+                    type="email"
+                    className="input-field"
+                    placeholder="example@facility.jp"
+                    value={email}
                     onChange={(e) => {
-                      setSelectedStaffId(e.target.value);
+                      setEmail(e.target.value);
                       setErrorMessage(null);
                     }}
-                  >
-                    {data.staffMembers.map((member) => {
-                      const aff = member.affiliationId
-                        ? getAffiliationName(member.affiliationId, data.affiliations)
-                        : '';
-                      return (
-                        <option key={member.id} value={member.id}>
-                          {member.name}
-                          {aff && aff !== '未所属' ? `（${aff}）` : ''}
-                        </option>
-                      );
-                    })}
-                  </select>
+                    autoComplete="email"
+                    required
+                  />
                 </div>
 
                 <div>
@@ -213,9 +170,124 @@ export function StaffLoginScreen({ onAuthenticated }: StaffLoginScreenProps) {
                 <button
                   type="submit"
                   className="btn btn-primary"
-                  disabled={!password}
+                  disabled={isSubmitting || !email.trim() || !password}
                 >
-                  ログイン
+                  {isSubmitting ? 'ログイン中…' : 'ログイン'}
+                </button>
+              </form>
+            </>
+          ) : (
+            <>
+              <h2 className="heading-section">新規施設・管理者登録</h2>
+              <p className="text-muted" style={{ marginTop: 0, marginBottom: '18px' }}>
+                新しい施設を作成し、最初の職員を管理者として登録します。2人目以降の職員はログイン後に設定画面から追加できます。
+              </p>
+
+              <form
+                onSubmit={(e) => void handleSubmit(e)}
+                style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}
+              >
+                <div>
+                  <label className="field-label" htmlFor="init-facility-name">
+                    施設名
+                  </label>
+                  <input
+                    id="init-facility-name"
+                    type="text"
+                    className="input-field"
+                    placeholder="例：ひかり児童ホーム"
+                    value={facilityName}
+                    onChange={(e) => {
+                      setFacilityName(e.target.value);
+                      setErrorMessage(null);
+                    }}
+                    required
+                  />
+                </div>
+
+                <div>
+                  <label className="field-label" htmlFor="init-staff-name">
+                    職員名（管理者）
+                  </label>
+                  <input
+                    id="init-staff-name"
+                    type="text"
+                    className="input-field"
+                    placeholder="例：山田 太郎"
+                    value={staffName}
+                    onChange={(e) => {
+                      setStaffName(e.target.value);
+                      setErrorMessage(null);
+                    }}
+                    required
+                  />
+                </div>
+
+                <div>
+                  <label className="field-label" htmlFor="init-staff-email">
+                    メールアドレス
+                  </label>
+                  <input
+                    id="init-staff-email"
+                    type="email"
+                    className="input-field"
+                    placeholder="example@facility.jp"
+                    value={email}
+                    onChange={(e) => {
+                      setEmail(e.target.value);
+                      setErrorMessage(null);
+                    }}
+                    autoComplete="email"
+                    required
+                  />
+                </div>
+
+                <div>
+                  <label className="field-label" htmlFor="init-staff-password">
+                    パスワード（6文字以上）
+                  </label>
+                  <input
+                    id="init-staff-password"
+                    type="password"
+                    className="input-field"
+                    placeholder="6文字以上で設定"
+                    value={password}
+                    onChange={(e) => {
+                      setPassword(e.target.value);
+                      setErrorMessage(null);
+                    }}
+                    minLength={6}
+                    autoComplete="new-password"
+                    required
+                  />
+                </div>
+
+                {errorMessage && (
+                  <div
+                    className="notice-box"
+                    style={{
+                      borderColor: '#d9c5be',
+                      backgroundColor: '#faf3f0',
+                      color: '#7f4c3f',
+                      fontSize: '0.88rem',
+                    }}
+                  >
+                    {errorMessage}
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={
+                    isSubmitting ||
+                    !facilityName.trim() ||
+                    !staffName.trim() ||
+                    !email.trim() ||
+                    password.length < 6
+                  }
+                >
+                  {isSubmitting ? '登録中…' : '施設を作成して登録'}
                 </button>
               </form>
             </>
@@ -230,8 +302,7 @@ export function StaffLoginScreen({ onAuthenticated }: StaffLoginScreenProps) {
               color: 'var(--text-secondary)',
             }}
           >
-            保存状態：{isConnected ? 'Googleドライブ連携中' : '端末内に保持中'}
-            {hasPendingSync ? '（未同期の変更あり）' : ''}
+            保存状態：クラウド保存（Firebase）
           </div>
         </section>
       </div>

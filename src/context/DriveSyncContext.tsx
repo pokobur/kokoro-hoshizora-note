@@ -8,7 +8,6 @@ import {
   useState,
 } from 'react';
 import {
-  AUTO_SYNC_DEBOUNCE_MS,
   getEffectiveGoogleClientId,
   isGoogleClientConfigured,
   MAX_DAILY_BACKUPS,
@@ -36,12 +35,6 @@ import {
 } from '../types/drive';
 import { generateId } from '../utils/id';
 import { useAppData } from './AppDataContext';
-
-const STORAGE_KEYS = {
-  DEVICE_ID: 'kokoro_note_device_id',
-  LAST_BACKUP_AT: 'kokoro_note_last_backup_at',
-  LAST_SYNCED_EXPORTED_AT: 'kokoro_note_last_synced_exported_at',
-} as const;
 
 export type RestoreModalStep = 'loading' | 'list' | 'confirm' | 'restoring' | 'completed';
 
@@ -92,55 +85,22 @@ interface DriveSyncContextType {
 
 const DriveSyncContext = createContext<DriveSyncContextType | undefined>(undefined);
 
-function getOrCreateDeviceId(): string {
-  try {
-    const existing = localStorage.getItem(STORAGE_KEYS.DEVICE_ID);
-    if (existing && existing.trim().length > 0) {
-      return existing;
-    }
-    const created = generateId('dev');
-    localStorage.setItem(STORAGE_KEYS.DEVICE_ID, created);
-    return created;
-  } catch {
-    return generateId('dev');
-  }
-}
-
-function readStorageString(key: string): string | null {
-  try {
-    return localStorage.getItem(key);
-  } catch {
-    return null;
-  }
-}
-
-function writeStorageString(key: string, value: string): void {
-  try {
-    localStorage.setItem(key, value);
-  } catch {
-    // Ignore storage errors
-  }
-}
-
 export function DriveSyncProvider({ children: childrenNodes }: { children: ReactNode }) {
   const {
     data,
     dataRevision,
     hasPendingSync,
+    currentStaff,
     clearPendingSync,
     restoreFromDriveData,
   } = useAppData();
 
-  const [deviceId] = useState<string>(() => getOrCreateDeviceId());
+  const [deviceId] = useState<string>(() => generateId('dev'));
   const [isConnected, setIsConnected] = useState(false);
   const [isConnecting, setIsConnecting] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
-  const [lastBackupAt, setLastBackupAt] = useState<string | null>(() =>
-    readStorageString(STORAGE_KEYS.LAST_BACKUP_AT)
-  );
-  const [lastSyncedExportedAt, setLastSyncedExportedAt] = useState<string | null>(() =>
-    readStorageString(STORAGE_KEYS.LAST_SYNCED_EXPORTED_AT)
-  );
+  const [lastBackupAt, setLastBackupAt] = useState<string | null>(null);
+  const [lastSyncedExportedAt, setLastSyncedExportedAt] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<DriveSyncNotice | null>(null);
   const [conflict, setConflict] = useState<DriveSyncConflict | null>(null);
   const [restoreModal, setRestoreModal] = useState<RestoreModalState>(INITIAL_RESTORE_STATE);
@@ -149,7 +109,6 @@ export function DriveSyncProvider({ children: childrenNodes }: { children: React
   const accessTokenRef = useRef<string | null>(null);
   const tokenExpiresAtRef = useRef<number>(0);
   const expiryTimerRef = useRef<number | null>(null);
-  const debounceTimerRef = useRef<number | null>(null);
   const isBusyRef = useRef(false);
 
   const dataRef = useRef(data);
@@ -215,21 +174,28 @@ export function DriveSyncProvider({ children: childrenNodes }: { children: React
         setIsConnected(false);
         setStatusNotice({
           type: hasPendingSyncRef.current ? 'warning' : 'info',
-          text: hasPendingSyncRef.current
-            ? 'Google連携の有効期限が切れました。未同期の記録があるため、再連携すると保存されます。'
-            : 'Google連携の有効期限が切れました。自動同期を続けるには再度連携してください。',
+          text: 'Google連携の有効期限が切れました。バックアップや復元を行う場合は再度連携してください。',
         });
       }, ttlMs);
     },
     [clearExpiryTimer]
   );
 
+  // Reset Drive state when staff logs out (no auto-reconnect across sessions)
+  useEffect(() => {
+    if (!currentStaff) {
+      invalidateToken();
+      setLastBackupAt(null);
+      setLastSyncedExportedAt(null);
+      setStatusNotice(null);
+      setConflict(null);
+      setRestoreModal(INITIAL_RESTORE_STATE);
+    }
+  }, [currentStaff, invalidateToken]);
+
   useEffect(() => {
     return () => {
       clearExpiryTimer();
-      if (debounceTimerRef.current !== null) {
-        window.clearTimeout(debounceTimerRef.current);
-      }
     };
   }, [clearExpiryTimer]);
 
@@ -264,14 +230,14 @@ export function DriveSyncProvider({ children: childrenNodes }: { children: React
       if (!isTokenValid() || !accessTokenRef.current) {
         invalidateToken({
           type: 'warning',
-          text: 'Googleドライブと未連携のため端末に保存しています。連携するとDriveへ同期されます。',
+          text: 'Googleドライブと未連携です。バックアップを取る場合は手動で連携してください。',
         });
         return false;
       }
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
         setStatusNotice({
           type: 'warning',
-          text: 'オフラインのため端末に保存しています。通信回復後にDriveへ同期します。',
+          text: 'オフラインのためGoogleドライブへのバックアップを実行できません。',
         });
         return false;
       }
@@ -346,8 +312,6 @@ export function DriveSyncProvider({ children: childrenNodes }: { children: React
           existingTodayFile?.id
         );
 
-        writeStorageString(STORAGE_KEYS.LAST_BACKUP_AT, payload.exportedAt);
-        writeStorageString(STORAGE_KEYS.LAST_SYNCED_EXPORTED_AT, payload.exportedAt);
         setLastBackupAt(payload.exportedAt);
         setLastSyncedExportedAt(payload.exportedAt);
         setConflict(null);
@@ -387,58 +351,6 @@ export function DriveSyncProvider({ children: childrenNodes }: { children: React
     },
     [buildPayload, clearPendingSync, deviceId, hasAnyContent, invalidateToken, isTokenValid]
   );
-
-  // Debounced auto-sync 5 seconds after changes when connected
-  useEffect(() => {
-    if (debounceTimerRef.current !== null) {
-      window.clearTimeout(debounceTimerRef.current);
-      debounceTimerRef.current = null;
-    }
-
-    if (
-      dataRevision === 0 ||
-      !hasPendingSync ||
-      !hasAnyContent() ||
-      conflict !== null
-    ) {
-      return;
-    }
-
-    if (!isConnected || !isTokenValid()) {
-      return;
-    }
-
-    debounceTimerRef.current = window.setTimeout(() => {
-      debounceTimerRef.current = null;
-      void performBackup({ forceOverwrite: false });
-    }, AUTO_SYNC_DEBOUNCE_MS);
-
-    return () => {
-      if (debounceTimerRef.current !== null) {
-        window.clearTimeout(debounceTimerRef.current);
-        debounceTimerRef.current = null;
-      }
-    };
-  }, [
-    dataRevision,
-    hasPendingSync,
-    isConnected,
-    conflict,
-    hasAnyContent,
-    isTokenValid,
-    performBackup,
-  ]);
-
-  // Sync automatically when coming back online if connected and pending
-  useEffect(() => {
-    const handleOnline = () => {
-      if (hasPendingSyncRef.current && isTokenValid() && conflict === null) {
-        void performBackup({ forceOverwrite: false });
-      }
-    };
-    window.addEventListener('online', handleOnline);
-    return () => window.removeEventListener('online', handleOnline);
-  }, [conflict, isTokenValid, performBackup]);
 
   const connectAndSync = useCallback(async () => {
     if (!isGoogleClientConfigured()) {
@@ -480,7 +392,7 @@ export function DriveSyncProvider({ children: childrenNodes }: { children: React
         } else {
           setStatusNotice({
             type: 'info',
-            text: 'Googleドライブと連携しました。記録が増えると自動的に専用フォルダへ保存されます。',
+            text: 'Googleドライブと連携しました。必要に応じて「今すぐ同期（手動バックアップ）」から保存できます。',
           });
         }
         return;
@@ -743,8 +655,7 @@ export function DriveSyncProvider({ children: childrenNodes }: { children: React
         }
       }
 
-      restoreFromDriveData(payloadToRestore.data);
-      writeStorageString(STORAGE_KEYS.LAST_SYNCED_EXPORTED_AT, payloadToRestore.exportedAt);
+      await restoreFromDriveData(payloadToRestore.data);
       setLastSyncedExportedAt(payloadToRestore.exportedAt);
       setConflict(null);
 

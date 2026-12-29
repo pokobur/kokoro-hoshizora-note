@@ -4,34 +4,96 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useRef,
   useState,
 } from 'react';
+import {
+  createUserWithEmailAndPassword,
+  onAuthStateChanged,
+  signInAnonymously,
+  signInWithEmailAndPassword,
+  signOut,
+} from 'firebase/auth';
+import {
+  collection,
+  doc,
+  getDocs,
+  onSnapshot,
+  query,
+  setDoc,
+  Unsubscribe,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  auth,
+  createStaffAuthAccount,
+  db,
+  sendStaffPasswordReset,
+} from '../services/firebase';
+import {
+  bindKioskFacilitySession,
+  clearKioskChildSession,
+  clearLegacyLocalStorageData,
+  createFacilityWithAdmin,
+  createStaffMemberInFirestore,
+  deleteAffiliationCascade,
+  deleteChildCascade,
+  deleteKioskSession,
+  deleteReflectionAndNotifications,
+  deleteStaffMemberInFirestore,
+  deleteStaffNoteAndNotifications,
+  enterKioskChildSession,
+  fetchFacilityInfo,
+  fetchStaffUserProfile,
+  lockSecretPocketGrant,
+  migrateLegacyDataToFirestore,
+  readLegacyLocalStorageData,
+  resetFacilityDataInFirestore,
+  resolveFacilityByCode,
+  saveAffiliationDoc,
+  saveChildDoc,
+  saveReflectionAndNotification,
+  saveStaffNoteAndNotification,
+  saveStaffReadStateDoc,
+  stripUndefined,
+  unlockSecretPocketWithLog,
+  updateChildFields,
+  updateStaffMemberInFirestore,
+  writeRestoredDataToFirestore,
+} from '../services/firestoreData';
 import { validateAppDataState } from '../services/googleDrive';
 import {
   Affiliation,
   AppDataState,
   ChildProfile,
   DepthLevel,
+  FacilityInfo,
   PasscodeSymbolId,
   ReflectionEntry,
   SecretAccessLog,
   SecretPocketEntry,
+  StaffChildReadMarker,
   StaffMember,
   StaffNote,
   StaffNoteComment,
+  StaffNoteCommentReadMarker,
   StaffNoteReply,
   StaffNotification,
+  StaffRole,
 } from '../types/models';
 import { toDateKey } from '../utils/dateUtils';
 import { getFiscalYear } from '../utils/gradeUtils';
 import { generateId } from '../utils/id';
 
-const DATA_STORAGE_KEY = 'kokoro_hoshizora_note_data_v1';
-const PENDING_SYNC_STORAGE_KEY = 'kokoro_hoshizora_note_pending_sync';
-const SAMPLE_PURGED_KEY = 'kokoro_note_sample_purged_v1';
+const KIOSK_CODE_SESSION_KEY = 'kokoro_note_kiosk_code';
+const MAX_NOTIFICATIONS = 500;
 
-const LEGACY_SAMPLE_STAFF_IDS = new Set(['staff_sato', 'staff_takahashi', 'staff_tanaka']);
-const LEGACY_SAMPLE_AFF_IDS = new Set(['aff_hikari', 'aff_sora', 'aff_aoba']);
+export interface KioskFacilityInfo {
+  facilityId: string;
+  facilityName: string;
+  facilityCode: string;
+}
 
 function createEmptyData(): AppDataState {
   return {
@@ -49,8 +111,6 @@ function createEmptyData(): AppDataState {
     notificationReadState: {},
   };
 }
-
-const MAX_NOTIFICATIONS = 500;
 
 function buildPreview(text: string): string | undefined {
   const normalized = text.trim().replace(/\s+/g, ' ');
@@ -97,6 +157,39 @@ interface AppDataContextType {
   data: AppDataState;
   dataRevision: number;
   hasPendingSync: boolean;
+  authReady: boolean;
+  facility: FacilityInfo | null;
+  currentStaff: StaffMember | null;
+  kioskFacility: KioskFacilityInfo | null;
+  kioskActiveChildId: string | null;
+  legacyLocalData: AppDataState | null;
+  registerFacilityAndAdmin: (
+    facilityName: string,
+    staffName: string,
+    email: string,
+    password: string
+  ) => Promise<void>;
+  loginStaff: (email: string, password: string) => Promise<void>;
+  logoutStaff: () => Promise<void>;
+  connectKioskFacility: (facilityCode: string) => Promise<void>;
+  enterKioskChild: (
+    childId: string,
+    passcode: PasscodeSymbolId[]
+  ) => Promise<void>;
+  exitKioskChild: () => Promise<void>;
+  disconnectKioskFacility: () => Promise<void>;
+  unlockChildSecretEntries: (
+    childId: string,
+    childName: string,
+    staffName: string,
+    reason: string
+  ) => Promise<SecretPocketEntry[]>;
+  lockChildSecretEntries: (childId: string) => Promise<void>;
+  migrateLegacyLocalStorage: () => Promise<{
+    children: number;
+    reflections: number;
+    staffNotes: number;
+  }>;
   addChild: (
     name: string,
     gradeLabel: string,
@@ -172,159 +265,79 @@ interface AppDataContextType {
   ) => SecretAccessLog;
   addStaffMember: (
     name: string,
+    email: string,
     password: string,
-    affiliationId?: string
-  ) => StaffMember | null;
+    affiliationId?: string,
+    role?: StaffRole
+  ) => Promise<StaffMember | null>;
   updateStaffMember: (
     id: string,
-    updates: { name: string; affiliationId?: string; password?: string }
-  ) => void;
-  updateStaffPassword: (id: string, nextPassword: string) => void;
-  removeStaffMember: (id: string) => void;
-  resetAllDataEmpty: () => void;
-  restoreFromDriveData: (nextData: AppDataState) => void;
+    updates: { name: string; affiliationId?: string; role?: StaffRole }
+  ) => Promise<void>;
+  sendStaffPasswordResetEmail: (email: string) => Promise<void>;
+  removeStaffMember: (id: string) => Promise<void>;
+  resetAllDataEmpty: () => Promise<void>;
+  restoreFromDriveData: (nextData: AppDataState) => Promise<void>;
   clearPendingSync: () => void;
 }
 
 const AppDataContext = createContext<AppDataContextType | undefined>(undefined);
 
-function purgeLegacySampleItems(state: AppDataState): AppDataState {
-  const purgedChildren = state.children.filter((c) => !c.isSample);
-  const validChildIds = new Set(purgedChildren.map((c) => c.id));
-  const purgedAffiliations = state.affiliations.filter(
-    (a) => !LEGACY_SAMPLE_AFF_IDS.has(a.id)
-  );
-  const validAffIds = new Set(purgedAffiliations.map((a) => a.id));
-
-  const nextReadState: Record<string, typeof state.staffReadState[string]> = {};
-  for (const [staffId, childMap] of Object.entries(state.staffReadState)) {
-    if (LEGACY_SAMPLE_STAFF_IDS.has(staffId)) continue;
-    const filteredChildMap: typeof childMap = {};
-    for (const [childId, marker] of Object.entries(childMap)) {
-      if (validChildIds.has(childId)) {
-        filteredChildMap[childId] = marker;
-      }
-    }
-    nextReadState[staffId] = filteredChildMap;
-  }
-
-  const purgedNotes = state.staffNotes.filter(
-    (n) => !n.isSample && validChildIds.has(n.childId)
-  );
-  const validNoteIds = new Set(purgedNotes.map((n) => n.id));
-
-  const nextCommentReadState: typeof state.noteCommentReadState = {};
-  for (const [staffId, noteMap] of Object.entries(state.noteCommentReadState ?? {})) {
-    if (LEGACY_SAMPLE_STAFF_IDS.has(staffId)) continue;
-    const filteredNoteMap: typeof noteMap = {};
-    for (const [noteId, marker] of Object.entries(noteMap)) {
-      if (validNoteIds.has(noteId)) {
-        filteredNoteMap[noteId] = marker;
-      }
-    }
-    nextCommentReadState[staffId] = filteredNoteMap;
-  }
-
-  const purgedNotifications = (state.notifications ?? []).filter((n) =>
-    validChildIds.has(n.childId)
-  );
-  const validNotifIds = new Set(purgedNotifications.map((n) => n.id));
-  const nextNotifReadState: typeof state.notificationReadState = {};
-  for (const [staffId, notifMap] of Object.entries(state.notificationReadState ?? {})) {
-    if (LEGACY_SAMPLE_STAFF_IDS.has(staffId)) continue;
-    const filteredNotifMap: typeof notifMap = {};
-    for (const [notifId, readAt] of Object.entries(notifMap)) {
-      if (validNotifIds.has(notifId)) {
-        filteredNotifMap[notifId] = readAt;
-      }
-    }
-    nextNotifReadState[staffId] = filteredNotifMap;
-  }
-
-  return {
-    schemaVersion: 1,
-    affiliations: purgedAffiliations,
-    children: purgedChildren.map((c) =>
-      c.affiliationId && !validAffIds.has(c.affiliationId)
-        ? { ...c, affiliationId: undefined }
-        : c
-    ),
-    reflections: state.reflections.filter(
-      (r) => !r.isSample && validChildIds.has(r.childId)
-    ),
-    secretEntries: state.secretEntries.filter(
-      (s) => !s.isSample && validChildIds.has(s.childId)
-    ),
-    staffNotes: purgedNotes,
-    secretAccessLogs: state.secretAccessLogs.filter((l) => !l.isSample),
-    staffMembers: state.staffMembers
-      .filter((m) => !LEGACY_SAMPLE_STAFF_IDS.has(m.id))
-      .map((m) =>
-        m.affiliationId && !validAffIds.has(m.affiliationId)
-          ? { ...m, affiliationId: undefined }
-          : m
-      ),
-    staffReadState: nextReadState,
-    noteCommentReadState: nextCommentReadState,
-    notifications: purgedNotifications,
-    notificationReadState: nextNotifReadState,
-  };
-}
-
-function loadInitialData(): AppDataState {
-  try {
-    const raw = localStorage.getItem(DATA_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as unknown;
-      const validated = validateAppDataState(parsed);
-      if (validated.ok) {
-        if (localStorage.getItem(SAMPLE_PURGED_KEY) !== '1') {
-          const cleaned = purgeLegacySampleItems(validated.data);
-          localStorage.setItem(SAMPLE_PURGED_KEY, '1');
-          localStorage.setItem(DATA_STORAGE_KEY, JSON.stringify(cleaned));
-          return cleaned;
-        }
-        return validated.data;
-      }
-    }
-    localStorage.setItem(SAMPLE_PURGED_KEY, '1');
-  } catch {
-    // Fall back to empty data on corrupted/unavailable storage
-  }
-  return createEmptyData();
-}
-
-function loadPendingSyncFlag(): boolean {
-  try {
-    return localStorage.getItem(PENDING_SYNC_STORAGE_KEY) === '1';
-  } catch {
-    return false;
-  }
-}
-
 export function AppDataProvider({ children: childrenNodes }: { children: ReactNode }) {
-  const [data, setData] = useState<AppDataState>(() => loadInitialData());
+  const [data, setData] = useState<AppDataState>(() => createEmptyData());
   const [dataRevision, setDataRevision] = useState(0);
-  const [hasPendingSync, setHasPendingSync] = useState<boolean>(() => loadPendingSyncFlag());
+  const [hasPendingSync, setHasPendingSync] = useState(false);
+
+  const [authReady, setAuthReady] = useState(false);
+  const [facility, setFacility] = useState<FacilityInfo | null>(null);
+  const [currentStaff, setCurrentStaff] = useState<StaffMember | null>(null);
+  const [kioskFacility, setKioskFacility] = useState<KioskFacilityInfo | null>(null);
+  const [kioskActiveChildId, setKioskActiveChildId] = useState<string | null>(null);
+  const [legacyLocalData, setLegacyLocalData] = useState<AppDataState | null>(() =>
+    readLegacyLocalStorageData(validateAppDataState)
+  );
+
+  const dataRef = useRef(data);
+  const facilityRef = useRef(facility);
+  const currentStaffRef = useRef(currentStaff);
+  const kioskFacilityRef = useRef(kioskFacility);
+  const suppressAuthObserverRef = useRef(false);
+
+  const facilityUnsubsRef = useRef<Unsubscribe[]>([]);
+  const childUnsubsRef = useRef<Unsubscribe[]>([]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(DATA_STORAGE_KEY, JSON.stringify(data));
-    } catch {
-      // Ignore quota errors
-    }
+    dataRef.current = data;
   }, [data]);
-
   useEffect(() => {
-    try {
-      localStorage.setItem(PENDING_SYNC_STORAGE_KEY, hasPendingSync ? '1' : '0');
-    } catch {
-      // Ignore storage errors
-    }
-  }, [hasPendingSync]);
+    facilityRef.current = facility;
+  }, [facility]);
+  useEffect(() => {
+    currentStaffRef.current = currentStaff;
+  }, [currentStaff]);
+  useEffect(() => {
+    kioskFacilityRef.current = kioskFacility;
+  }, [kioskFacility]);
 
-  const mutateData = useCallback((updater: (prev: AppDataState) => AppDataState) => {
-    setData((prev) => updater(prev));
+  const stopChildListeners = useCallback(() => {
+    for (const unsub of childUnsubsRef.current) {
+      unsub();
+    }
+    childUnsubsRef.current = [];
+  }, []);
+
+  const stopAllListeners = useCallback(() => {
+    stopChildListeners();
+    for (const unsub of facilityUnsubsRef.current) {
+      unsub();
+    }
+    facilityUnsubsRef.current = [];
+  }, [stopChildListeners]);
+
+  const activeFacilityId =
+    facility?.id ?? kioskFacility?.facilityId ?? null;
+
+  const markLocalRevision = useCallback(() => {
     setDataRevision((r) => r + 1);
     setHasPendingSync(true);
   }, []);
@@ -333,10 +346,547 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
     setHasPendingSync(false);
   }, []);
 
-  const restoreFromDriveData = useCallback((nextData: AppDataState) => {
-    setData(nextData);
+  const startStaffSubscriptions = useCallback(
+    (facilityId: string, staffUid: string) => {
+      stopAllListeners();
+      const unsubs: Unsubscribe[] = [];
+
+      unsubs.push(
+        onSnapshot(
+          doc(db, 'facilities', facilityId),
+          (snap) => {
+            if (snap.exists()) {
+              setFacility(snap.data() as FacilityInfo);
+            }
+          },
+          (err) => console.warn('facility snapshot error:', err)
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          collection(db, 'facilities', facilityId, 'affiliations'),
+          (snap) => {
+            const list = snap.docs.map((d) => d.data() as Affiliation);
+            setData((prev) => ({ ...prev, affiliations: list }));
+          },
+          (err) => console.warn('affiliations snapshot error:', err)
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          collection(db, 'facilities', facilityId, 'children'),
+          (snap) => {
+            const list = snap.docs.map((d) => d.data() as ChildProfile);
+            setData((prev) => ({ ...prev, children: list }));
+          },
+          (err) => console.warn('children snapshot error:', err)
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          collection(db, 'facilities', facilityId, 'reflections'),
+          (snap) => {
+            const list = snap.docs.map((d) => d.data() as ReflectionEntry);
+            setData((prev) => ({ ...prev, reflections: list }));
+          },
+          (err) => console.warn('reflections snapshot error:', err)
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          collection(db, 'facilities', facilityId, 'staffNotes'),
+          (snap) => {
+            const list = snap.docs.map((d) => d.data() as StaffNote);
+            setData((prev) => ({ ...prev, staffNotes: list }));
+          },
+          (err) => console.warn('staffNotes snapshot error:', err)
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          collection(db, 'facilities', facilityId, 'secretAccessLogs'),
+          (snap) => {
+            const list = snap.docs.map((d) => d.data() as SecretAccessLog);
+            setData((prev) => ({ ...prev, secretAccessLogs: list }));
+          },
+          (err) => console.warn('secretAccessLogs snapshot error:', err)
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          collection(db, 'facilities', facilityId, 'staffMembers'),
+          (snap) => {
+            const list = snap.docs.map((d) => d.data() as StaffMember);
+            setData((prev) => ({ ...prev, staffMembers: list }));
+            const mine = list.find((m) => m.id === staffUid);
+            if (mine) {
+              setCurrentStaff(mine);
+            }
+          },
+          (err) => console.warn('staffMembers snapshot error:', err)
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          collection(db, 'facilities', facilityId, 'notifications'),
+          (snap) => {
+            const list = snap.docs
+              .map((d) => d.data() as StaffNotification)
+              .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+            setData((prev) => ({ ...prev, notifications: list }));
+          },
+          (err) => console.warn('notifications snapshot error:', err)
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          doc(db, 'facilities', facilityId, 'staffReadStates', staffUid),
+          (snap) => {
+            const raw = snap.exists()
+              ? (snap.data() as {
+                  childReadState?: Record<string, StaffChildReadMarker>;
+                  noteCommentReadState?: Record<string, StaffNoteCommentReadMarker>;
+                  notificationReadState?: Record<string, string>;
+                })
+              : {};
+            setData((prev) => ({
+              ...prev,
+              staffReadState: {
+                ...prev.staffReadState,
+                [staffUid]: raw.childReadState ?? {},
+              },
+              noteCommentReadState: {
+                ...prev.noteCommentReadState,
+                [staffUid]: raw.noteCommentReadState ?? {},
+              },
+              notificationReadState: {
+                ...prev.notificationReadState,
+                [staffUid]: raw.notificationReadState ?? {},
+              },
+            }));
+          },
+          (err) => console.warn('staffReadStates snapshot error:', err)
+        )
+      );
+
+      facilityUnsubsRef.current = unsubs;
+    },
+    [stopAllListeners]
+  );
+
+  const startKioskBaseSubscriptions = useCallback(
+    (facilityId: string) => {
+      stopAllListeners();
+      const unsubs: Unsubscribe[] = [];
+
+      unsubs.push(
+        onSnapshot(
+          collection(db, 'facilities', facilityId, 'affiliations'),
+          (snap) => {
+            const list = snap.docs.map((d) => d.data() as Affiliation);
+            setData((prev) => ({ ...prev, affiliations: list }));
+          },
+          (err) => console.warn('kiosk affiliations error:', err)
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          collection(db, 'facilities', facilityId, 'children'),
+          (snap) => {
+            const list = snap.docs.map((d) => d.data() as ChildProfile);
+            setData((prev) => ({ ...prev, children: list }));
+          },
+          (err) => console.warn('kiosk children error:', err)
+        )
+      );
+
+      facilityUnsubsRef.current = unsubs;
+    },
+    [stopAllListeners]
+  );
+
+  const startKioskChildSubscriptions = useCallback(
+    (facilityId: string, childId: string) => {
+      stopChildListeners();
+      const unsubs: Unsubscribe[] = [];
+
+      unsubs.push(
+        onSnapshot(
+          query(
+            collection(db, 'facilities', facilityId, 'reflections'),
+            where('childId', '==', childId)
+          ),
+          (snap) => {
+            const list = snap.docs.map((d) => d.data() as ReflectionEntry);
+            setData((prev) => ({ ...prev, reflections: list }));
+          },
+          (err) => console.warn('kiosk reflections error:', err)
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          query(
+            collection(db, 'facilities', facilityId, 'secretEntries'),
+            where('childId', '==', childId)
+          ),
+          (snap) => {
+            const list = snap.docs.map((d) => d.data() as SecretPocketEntry);
+            setData((prev) => ({ ...prev, secretEntries: list }));
+          },
+          (err) => console.warn('kiosk secretEntries error:', err)
+        )
+      );
+
+      childUnsubsRef.current = unsubs;
+    },
+    [stopChildListeners]
+  );
+
+  // Observe Firebase Auth state
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (user) => {
+      if (suppressAuthObserverRef.current) {
+        return;
+      }
+
+      if (!user) {
+        stopAllListeners();
+        setFacility(null);
+        setCurrentStaff(null);
+        setKioskFacility(null);
+        setKioskActiveChildId(null);
+        setData(createEmptyData());
+        setHasPendingSync(false);
+        setAuthReady(true);
+        return;
+      }
+
+      if (user.isAnonymous) {
+        const storedCode = sessionStorage.getItem(KIOSK_CODE_SESSION_KEY);
+        if (storedCode) {
+          try {
+            const resolved = await resolveFacilityByCode(storedCode);
+            if (resolved) {
+              await bindKioskFacilitySession({
+                facilityId: resolved.facilityId,
+                anonUid: user.uid,
+                facilityCode: resolved.facilityCode,
+              });
+              setKioskFacility(resolved);
+              setKioskActiveChildId(null);
+              startKioskBaseSubscriptions(resolved.facilityId);
+              setAuthReady(true);
+              return;
+            }
+          } catch (err) {
+            console.warn('Failed to rebind kiosk session:', err);
+          }
+        }
+        setAuthReady(true);
+        return;
+      }
+
+      // Non-anonymous staff session
+      try {
+        const profile = await fetchStaffUserProfile(user.uid);
+        if (!profile) {
+          stopAllListeners();
+          setFacility(null);
+          setCurrentStaff(null);
+          setData(createEmptyData());
+          setAuthReady(true);
+          return;
+        }
+        const fac = await fetchFacilityInfo(profile.facilityId);
+        const staffMember: StaffMember = {
+          id: profile.uid,
+          uid: profile.uid,
+          name: profile.name,
+          email: profile.email,
+          role: profile.role,
+          ...(profile.affiliationId ? { affiliationId: profile.affiliationId } : {}),
+          createdAt: profile.createdAt,
+        };
+        setKioskFacility(null);
+        setKioskActiveChildId(null);
+        setFacility(fac);
+        setCurrentStaff(staffMember);
+        startStaffSubscriptions(profile.facilityId, profile.uid);
+      } catch (err) {
+        console.warn('Failed to restore staff session:', err);
+      } finally {
+        setAuthReady(true);
+      }
+    });
+
+    return () => {
+      unsub();
+      stopAllListeners();
+    };
+  }, [startKioskBaseSubscriptions, startStaffSubscriptions, stopAllListeners]);
+
+  const registerFacilityAndAdmin = useCallback(
+    async (
+      facilityName: string,
+      staffName: string,
+      email: string,
+      password: string
+    ) => {
+      suppressAuthObserverRef.current = true;
+      try {
+        if (auth.currentUser) {
+          await signOut(auth);
+        }
+        const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
+        const created = await createFacilityWithAdmin({
+          uid: cred.user.uid,
+          facilityName,
+          staffName,
+          email,
+        });
+        setKioskFacility(null);
+        setKioskActiveChildId(null);
+        setFacility(created.facility);
+        setCurrentStaff(created.staffMember);
+        setData({
+          ...createEmptyData(),
+          staffMembers: [created.staffMember],
+        });
+        setLegacyLocalData(readLegacyLocalStorageData(validateAppDataState));
+        startStaffSubscriptions(created.facility.id, created.staffMember.id);
+        setAuthReady(true);
+      } finally {
+        suppressAuthObserverRef.current = false;
+      }
+    },
+    [startStaffSubscriptions]
+  );
+
+  const loginStaff = useCallback(
+    async (email: string, password: string) => {
+      suppressAuthObserverRef.current = true;
+      try {
+        if (auth.currentUser) {
+          await signOut(auth);
+        }
+        const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
+        const profile = await fetchStaffUserProfile(cred.user.uid);
+        if (!profile) {
+          await signOut(auth);
+          throw new Error('このアカウントに紐づく職員情報が見つかりません。');
+        }
+        const fac = await fetchFacilityInfo(profile.facilityId);
+        const staffMember: StaffMember = {
+          id: profile.uid,
+          uid: profile.uid,
+          name: profile.name,
+          email: profile.email,
+          role: profile.role,
+          ...(profile.affiliationId ? { affiliationId: profile.affiliationId } : {}),
+          createdAt: profile.createdAt,
+        };
+        setKioskFacility(null);
+        setKioskActiveChildId(null);
+        setFacility(fac);
+        setCurrentStaff(staffMember);
+        setLegacyLocalData(readLegacyLocalStorageData(validateAppDataState));
+        startStaffSubscriptions(profile.facilityId, profile.uid);
+        setAuthReady(true);
+      } finally {
+        suppressAuthObserverRef.current = false;
+      }
+    },
+    [startStaffSubscriptions]
+  );
+
+  const logoutStaff = useCallback(async () => {
+    stopAllListeners();
+    setFacility(null);
+    setCurrentStaff(null);
+    setKioskFacility(null);
+    setKioskActiveChildId(null);
+    setData(createEmptyData());
     setHasPendingSync(false);
+    await signOut(auth);
+  }, [stopAllListeners]);
+
+  const connectKioskFacility = useCallback(
+    async (rawCode: string) => {
+      suppressAuthObserverRef.current = true;
+      try {
+        let user = auth.currentUser;
+        if (!user || !user.isAnonymous) {
+          if (user) {
+            await signOut(auth);
+          }
+          const cred = await signInAnonymously(auth);
+          user = cred.user;
+        }
+        const resolved = await resolveFacilityByCode(rawCode);
+        if (!resolved) {
+          throw new Error('施設コードが見つかりませんでした。番号をご確認ください。');
+        }
+        await bindKioskFacilitySession({
+          facilityId: resolved.facilityId,
+          anonUid: user.uid,
+          facilityCode: resolved.facilityCode,
+        });
+        sessionStorage.setItem(KIOSK_CODE_SESSION_KEY, resolved.facilityCode);
+        setFacility(null);
+        setCurrentStaff(null);
+        setData(createEmptyData());
+        setKioskFacility(resolved);
+        setKioskActiveChildId(null);
+        startKioskBaseSubscriptions(resolved.facilityId);
+        setAuthReady(true);
+      } finally {
+        suppressAuthObserverRef.current = false;
+      }
+    },
+    [startKioskBaseSubscriptions]
+  );
+
+  const enterKioskChild = useCallback(
+    async (childId: string, passcode: PasscodeSymbolId[]) => {
+      const kf = kioskFacilityRef.current;
+      const user = auth.currentUser;
+      if (!kf || !user || !user.isAnonymous) {
+        throw new Error('施設との接続が切れています。再度接続してください。');
+      }
+      await enterKioskChildSession({
+        facilityId: kf.facilityId,
+        anonUid: user.uid,
+        facilityCode: kf.facilityCode,
+        childId,
+        passcodeAttempt: passcode,
+      });
+      setKioskActiveChildId(childId);
+      startKioskChildSubscriptions(kf.facilityId, childId);
+    },
+    [startKioskChildSubscriptions]
+  );
+
+  const exitKioskChild = useCallback(async () => {
+    stopChildListeners();
+    setKioskActiveChildId(null);
+    setData((prev) => ({
+      ...prev,
+      reflections: [],
+      secretEntries: [],
+    }));
+    const kf = kioskFacilityRef.current;
+    const user = auth.currentUser;
+    if (kf && user && user.isAnonymous) {
+      try {
+        await clearKioskChildSession({
+          facilityId: kf.facilityId,
+          anonUid: user.uid,
+          facilityCode: kf.facilityCode,
+        });
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+  }, [stopChildListeners]);
+
+  const disconnectKioskFacility = useCallback(async () => {
+    stopAllListeners();
+    sessionStorage.removeItem(KIOSK_CODE_SESSION_KEY);
+    const kf = kioskFacilityRef.current;
+    const user = auth.currentUser;
+    setKioskFacility(null);
+    setKioskActiveChildId(null);
+    setData(createEmptyData());
+    if (kf && user && user.isAnonymous) {
+      await deleteKioskSession(kf.facilityId, user.uid);
+    }
+    if (user && user.isAnonymous) {
+      await signOut(auth);
+    }
+  }, [stopAllListeners]);
+
+  const unlockChildSecretEntries = useCallback(
+    async (
+      childId: string,
+      childName: string,
+      staffName: string,
+      reason: string
+    ): Promise<SecretPocketEntry[]> => {
+      const fac = facilityRef.current;
+      const staff = currentStaffRef.current;
+      if (!fac || !staff) {
+        throw new Error('ログイン情報が見つかりません。');
+      }
+      const { entries } = await unlockSecretPocketWithLog({
+        facilityId: fac.id,
+        childId,
+        childName,
+        staffUid: staff.id,
+        staffName,
+        reason,
+      });
+      return entries;
+    },
+    []
+  );
+
+  const lockChildSecretEntries = useCallback(async (childId: string) => {
+    const fac = facilityRef.current;
+    const staff = currentStaffRef.current;
+    if (!fac || !staff) return;
+    await lockSecretPocketGrant(fac.id, staff.id, childId);
   }, []);
+
+  const migrateLegacyLocalStorage = useCallback(async () => {
+    const fac = facilityRef.current;
+    const staff = currentStaffRef.current;
+    if (!fac || !staff) {
+      throw new Error('施設へログインしてから移行してください。');
+    }
+    const legacy = readLegacyLocalStorageData(validateAppDataState);
+    if (!legacy) {
+      throw new Error('移行可能な旧データが見つかりませんでした。');
+    }
+    const summary = await migrateLegacyDataToFirestore({
+      facilityId: fac.id,
+      staffUid: staff.id,
+      legacy,
+    });
+    clearLegacyLocalStorageData();
+    setLegacyLocalData(null);
+    markLocalRevision();
+    return summary;
+  }, [markLocalRevision]);
+
+  const persistStaffReadMarkers = useCallback(
+    (
+      staffId: string,
+      childReadState: Record<string, StaffChildReadMarker>,
+      noteCommentReadState: Record<string, StaffNoteCommentReadMarker>,
+      notificationReadState: Record<string, string>
+    ) => {
+      const facId = facilityRef.current?.id;
+      if (!facId || !staffId) return;
+      void saveStaffReadStateDoc({
+        facilityId: facId,
+        staffUid: staffId,
+        childReadState,
+        noteCommentReadState,
+        notificationReadState,
+      }).catch((err) => console.warn('Failed to save staff read state:', err));
+    },
+    []
+  );
 
   const addChild = useCallback(
     (
@@ -368,16 +918,23 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
         ...(cleanAffiliationId !== undefined ? { affiliationId: cleanAffiliationId } : {}),
         passcode: [...passcode],
         customFeelings: [],
+        secretEntryCount: 0,
         createdAt: now,
         updatedAt: now,
       };
-      mutateData((prev) => ({
+      setData((prev) => ({
         ...prev,
         children: [...prev.children, profile],
       }));
+      if (activeFacilityId) {
+        void saveChildDoc(activeFacilityId, profile).catch((err) =>
+          console.error('Failed to add child:', err)
+        );
+      }
+      markLocalRevision();
       return profile;
     },
-    [mutateData]
+    [activeFacilityId, markLocalRevision]
   );
 
   const updateChildProfile = useCallback(
@@ -408,105 +965,131 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
           ? updates.affiliationId
           : undefined;
 
-      mutateData((prev) => ({
+      const existing = dataRef.current.children.find((c) => c.id === childId);
+      if (!existing) return;
+
+      const nextChild: ChildProfile = {
+        ...existing,
+        name: trimmedName,
+        gradeLabel: trimmedGrade,
+        gradeBaseFiscalYear: getFiscalYear(nowDate),
+        updatedAt: now,
+      };
+      if (validPreschoolAge !== undefined) {
+        nextChild.preschoolAge = validPreschoolAge;
+      } else {
+        delete nextChild.preschoolAge;
+      }
+      if (cleanAffiliationId !== undefined) {
+        nextChild.affiliationId = cleanAffiliationId;
+      } else {
+        delete nextChild.affiliationId;
+      }
+
+      setData((prev) => ({
         ...prev,
-        children: prev.children.map((c) => {
-          if (c.id !== childId) return c;
-          const next: ChildProfile = {
-            ...c,
-            name: trimmedName,
-            gradeLabel: trimmedGrade,
-            gradeBaseFiscalYear: getFiscalYear(nowDate),
-            updatedAt: now,
-          };
-          if (validPreschoolAge !== undefined) {
-            next.preschoolAge = validPreschoolAge;
-          } else {
-            delete next.preschoolAge;
-          }
-          if (cleanAffiliationId !== undefined) {
-            next.affiliationId = cleanAffiliationId;
-          } else {
-            delete next.affiliationId;
-          }
-          return next;
-        }),
+        children: prev.children.map((c) => (c.id === childId ? nextChild : c)),
       }));
+      if (activeFacilityId) {
+        void saveChildDoc(activeFacilityId, nextChild).catch((err) =>
+          console.error('Failed to update child:', err)
+        );
+      }
+      markLocalRevision();
     },
-    [mutateData]
+    [activeFacilityId, markLocalRevision]
   );
 
   const deleteChild = useCallback(
     (childId: string) => {
-      mutateData((prev) => {
-        const nextReadState: typeof prev.staffReadState = {};
-        for (const [staffId, childMap] of Object.entries(prev.staffReadState)) {
-          const rest = { ...childMap };
-          delete rest[childId];
-          nextReadState[staffId] = rest;
+      const cur = dataRef.current;
+      const reflectionIds = cur.reflections
+        .filter((r) => r.childId === childId)
+        .map((r) => r.id);
+      const noteIds = cur.staffNotes
+        .filter((n) => n.childId === childId)
+        .map((n) => n.id);
+      const notificationIds = cur.notifications
+        .filter((n) => n.childId === childId)
+        .map((n) => n.id);
+
+      setData((prev) => ({
+        ...prev,
+        children: prev.children.filter((c) => c.id !== childId),
+        reflections: prev.reflections.filter((r) => r.childId !== childId),
+        secretEntries: prev.secretEntries.filter((s) => s.childId !== childId),
+        staffNotes: prev.staffNotes.filter((n) => n.childId !== childId),
+        notifications: prev.notifications.filter((n) => n.childId !== childId),
+      }));
+
+      if (activeFacilityId) {
+        void deleteChildCascade({
+          facilityId: activeFacilityId,
+          childId,
+          reflectionIds,
+          noteIds,
+          notificationIds,
+        }).catch((err) => console.error('Failed to delete child cascade:', err));
+
+        // Clean up secret entries if admin
+        if (currentStaffRef.current?.role === 'admin') {
+          void getDocs(
+            query(
+              collection(db, 'facilities', activeFacilityId, 'secretEntries'),
+              where('childId', '==', childId)
+            )
+          )
+            .then(async (snap) => {
+              if (snap.empty) return;
+              const batch = writeBatch(db);
+              for (const d of snap.docs) {
+                batch.delete(d.ref);
+              }
+              await batch.commit();
+            })
+            .catch(() => {});
         }
-        const deletedNoteIds = new Set(
-          prev.staffNotes.filter((n) => n.childId === childId).map((n) => n.id)
-        );
-        const nextCommentReadState: typeof prev.noteCommentReadState = {};
-        for (const [staffId, noteMap] of Object.entries(prev.noteCommentReadState ?? {})) {
-          const rest = { ...noteMap };
-          for (const noteId of deletedNoteIds) {
-            delete rest[noteId];
-          }
-          nextCommentReadState[staffId] = rest;
-        }
-        const nextNotifications = (prev.notifications ?? []).filter(
-          (n) => n.childId !== childId
-        );
-        const validNotifIds = new Set(nextNotifications.map((n) => n.id));
-        const nextNotifReadState: typeof prev.notificationReadState = {};
-        for (const [staffId, notifMap] of Object.entries(prev.notificationReadState ?? {})) {
-          const rest: Record<string, string> = {};
-          for (const [notifId, readAt] of Object.entries(notifMap)) {
-            if (validNotifIds.has(notifId)) rest[notifId] = readAt;
-          }
-          nextNotifReadState[staffId] = rest;
-        }
-        return {
-          ...prev,
-          children: prev.children.filter((c) => c.id !== childId),
-          reflections: prev.reflections.filter((r) => r.childId !== childId),
-          secretEntries: prev.secretEntries.filter((s) => s.childId !== childId),
-          staffNotes: prev.staffNotes.filter((n) => n.childId !== childId),
-          staffReadState: nextReadState,
-          noteCommentReadState: nextCommentReadState,
-          notifications: nextNotifications,
-          notificationReadState: nextNotifReadState,
-        };
-      });
+      }
+      markLocalRevision();
     },
-    [mutateData]
+    [activeFacilityId, markLocalRevision]
   );
 
   const addAffiliation = useCallback(
     (name: string): Affiliation | null => {
       const trimmed = name.trim();
       if (!trimmed) return null;
+      if (dataRef.current.affiliations.some((a) => a.name === trimmed)) {
+        return null;
+      }
       const created: Affiliation = { id: generateId('aff'), name: trimmed };
-      mutateData((prev) => {
-        if (prev.affiliations.some((a) => a.name === trimmed)) {
-          return prev;
-        }
-        return {
-          ...prev,
-          affiliations: [...prev.affiliations, created],
-        };
-      });
+      setData((prev) => ({
+        ...prev,
+        affiliations: [...prev.affiliations, created],
+      }));
+      if (activeFacilityId) {
+        void saveAffiliationDoc(activeFacilityId, created).catch((err) =>
+          console.error('Failed to save affiliation:', err)
+        );
+      }
+      markLocalRevision();
       return created;
     },
-    [mutateData]
+    [activeFacilityId, markLocalRevision]
   );
 
   const removeAffiliation = useCallback(
     (id: string) => {
       const now = new Date().toISOString();
-      mutateData((prev) => ({
+      const cur = dataRef.current;
+      const affectedChildIds = cur.children
+        .filter((c) => c.affiliationId === id)
+        .map((c) => c.id);
+      const affectedStaffIds = cur.staffMembers
+        .filter((m) => m.affiliationId === id)
+        .map((m) => m.id);
+
+      setData((prev) => ({
         ...prev,
         affiliations: prev.affiliations.filter((a) => a.id !== id),
         children: prev.children.map((c) => {
@@ -522,61 +1105,93 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
           return next;
         }),
       }));
+
+      if (activeFacilityId) {
+        void deleteAffiliationCascade({
+          facilityId: activeFacilityId,
+          affiliationId: id,
+          affectedChildIds,
+          affectedStaffIds,
+        }).catch((err) => console.error('Failed to delete affiliation:', err));
+      }
+      markLocalRevision();
     },
-    [mutateData]
+    [activeFacilityId, markLocalRevision]
   );
 
   const updateChildPasscode = useCallback(
     (childId: string, passcode: PasscodeSymbolId[]) => {
       const now = new Date().toISOString();
-      mutateData((prev) => ({
+      const nextPasscode = [...passcode];
+      setData((prev) => ({
         ...prev,
         children: prev.children.map((c) =>
-          c.id === childId ? { ...c, passcode: [...passcode], updatedAt: now } : c
+          c.id === childId ? { ...c, passcode: nextPasscode, updatedAt: now } : c
         ),
       }));
+      if (activeFacilityId) {
+        void updateChildFields(activeFacilityId, childId, {
+          passcode: nextPasscode,
+          updatedAt: now,
+        }).catch((err) => console.error('Failed to update passcode:', err));
+      }
+      markLocalRevision();
     },
-    [mutateData]
+    [activeFacilityId, markLocalRevision]
   );
 
   const addCustomFeeling = useCallback(
     (childId: string, word: string) => {
       const trimmed = word.trim();
       if (!trimmed) return;
+      const target = dataRef.current.children.find((c) => c.id === childId);
+      if (!target || target.customFeelings.includes(trimmed)) return;
+      const nextFeelings = [...target.customFeelings, trimmed];
       const now = new Date().toISOString();
-      mutateData((prev) => ({
+
+      setData((prev) => ({
         ...prev,
-        children: prev.children.map((c) => {
-          if (c.id !== childId) return c;
-          if (c.customFeelings.includes(trimmed)) return c;
-          return {
-            ...c,
-            customFeelings: [...c.customFeelings, trimmed],
-            updatedAt: now,
-          };
-        }),
+        children: prev.children.map((c) =>
+          c.id === childId
+            ? { ...c, customFeelings: nextFeelings, updatedAt: now }
+            : c
+        ),
       }));
+      if (activeFacilityId) {
+        void updateChildFields(activeFacilityId, childId, {
+          customFeelings: nextFeelings,
+          updatedAt: now,
+        }).catch((err) => console.error('Failed to add custom feeling:', err));
+      }
+      markLocalRevision();
     },
-    [mutateData]
+    [activeFacilityId, markLocalRevision]
   );
 
   const removeCustomFeeling = useCallback(
     (childId: string, word: string) => {
+      const target = dataRef.current.children.find((c) => c.id === childId);
+      if (!target) return;
+      const nextFeelings = target.customFeelings.filter((w) => w !== word);
       const now = new Date().toISOString();
-      mutateData((prev) => ({
+
+      setData((prev) => ({
         ...prev,
         children: prev.children.map((c) =>
           c.id === childId
-            ? {
-                ...c,
-                customFeelings: c.customFeelings.filter((w) => w !== word),
-                updatedAt: now,
-              }
+            ? { ...c, customFeelings: nextFeelings, updatedAt: now }
             : c
         ),
       }));
+      if (activeFacilityId) {
+        void updateChildFields(activeFacilityId, childId, {
+          customFeelings: nextFeelings,
+          updatedAt: now,
+        }).catch((err) => console.error('Failed to remove custom feeling:', err));
+      }
+      markLocalRevision();
     },
-    [mutateData]
+    [activeFacilityId, markLocalRevision]
   );
 
   const addReflection = useCallback(
@@ -605,98 +1220,112 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
         createdAt: iso,
         updatedAt: iso,
       };
-      mutateData((prev) => {
-        const child = prev.children.find((c) => c.id === input.childId);
-        const childName = child?.name ?? 'こども';
-        const preview = buildPreview(
-          [...input.weathers, ...input.feelings].join('・') || input.freeNote
+      const child = dataRef.current.children.find((c) => c.id === input.childId);
+      const childName = child?.name ?? 'こども';
+      const preview = buildPreview(
+        [...input.weathers, ...input.feelings].join('・') || input.freeNote
+      );
+      const notif: StaffNotification = {
+        id: generateId('notif'),
+        type: 'reflection_created',
+        childId: input.childId,
+        childName,
+        actorName: childName,
+        reflectionId: entry.id,
+        ...(preview ? { preview } : {}),
+        createdAt: iso,
+      };
+
+      setData((prev) => ({
+        ...prev,
+        reflections: [entry, ...prev.reflections],
+        notifications: prependNotification(prev.notifications, notif),
+      }));
+      if (activeFacilityId) {
+        void saveReflectionAndNotification(activeFacilityId, entry, notif).catch(
+          (err) => console.error('Failed to add reflection:', err)
         );
-        const notif: StaffNotification = {
-          id: generateId('notif'),
-          type: 'reflection_created',
-          childId: input.childId,
-          childName,
-          actorName: childName,
-          reflectionId: entry.id,
-          ...(preview ? { preview } : {}),
-          createdAt: iso,
-        };
-        return {
-          ...prev,
-          reflections: [entry, ...prev.reflections],
-          notifications: prependNotification(prev.notifications ?? [], notif),
-        };
-      });
+      }
+      markLocalRevision();
       return entry;
     },
-    [mutateData]
+    [activeFacilityId, markLocalRevision]
   );
 
   const updateReflection = useCallback(
     (id: string, input: Omit<NewReflectionInput, 'childId'>) => {
       const now = new Date().toISOString();
-      mutateData((prev) => {
-        const target = prev.reflections.find((r) => r.id === id);
-        let nextNotifications = prev.notifications ?? [];
-        if (target) {
-          const child = prev.children.find((c) => c.id === target.childId);
-          const childName = child?.name ?? 'こども';
-          const preview = buildPreview(
-            [...input.weathers, ...input.feelings].join('・') || input.freeNote
-          );
-          nextNotifications = prependNotification(nextNotifications, {
-            id: generateId('notif'),
-            type: 'reflection_updated',
-            childId: target.childId,
-            childName,
-            actorName: childName,
-            reflectionId: target.id,
-            ...(preview ? { preview } : {}),
-            createdAt: now,
-          });
-        }
-        return {
-          ...prev,
-          reflections: prev.reflections.map((r) =>
-            r.id === id
-              ? {
-                  ...r,
-                  depth: input.depth,
-                  weathers: [...input.weathers],
-                  feelings: [...input.feelings],
-                  scenes: [...input.scenes],
-                  sceneNote: input.sceneNote.trim(),
-                  bodyFeelings: [...input.bodyFeelings],
-                  bodyNote: input.bodyNote.trim(),
-                  innerPrompt: input.innerPrompt,
-                  innerAnswer: input.innerAnswer.trim(),
-                  helpOrShowTags: [...input.helpOrShowTags],
-                  helpOrShowNote: input.helpOrShowNote.trim(),
-                  tomorrowWishTags: [...input.tomorrowWishTags],
-                  tomorrowWishNote: input.tomorrowWishNote.trim(),
-                  freeNote: input.freeNote.trim(),
-                  updatedAt: now,
-                }
-              : r
-          ),
-          notifications: nextNotifications,
-        };
-      });
+      const target = dataRef.current.reflections.find((r) => r.id === id);
+      if (!target) return;
+
+      const updated: ReflectionEntry = {
+        ...target,
+        depth: input.depth,
+        weathers: [...input.weathers],
+        feelings: [...input.feelings],
+        scenes: [...input.scenes],
+        sceneNote: input.sceneNote.trim(),
+        bodyFeelings: [...input.bodyFeelings],
+        bodyNote: input.bodyNote.trim(),
+        innerPrompt: input.innerPrompt,
+        innerAnswer: input.innerAnswer.trim(),
+        helpOrShowTags: [...input.helpOrShowTags],
+        helpOrShowNote: input.helpOrShowNote.trim(),
+        tomorrowWishTags: [...input.tomorrowWishTags],
+        tomorrowWishNote: input.tomorrowWishNote.trim(),
+        freeNote: input.freeNote.trim(),
+        updatedAt: now,
+      };
+
+      const child = dataRef.current.children.find((c) => c.id === target.childId);
+      const childName = child?.name ?? 'こども';
+      const preview = buildPreview(
+        [...input.weathers, ...input.feelings].join('・') || input.freeNote
+      );
+      const notif: StaffNotification = {
+        id: generateId('notif'),
+        type: 'reflection_updated',
+        childId: target.childId,
+        childName,
+        actorName: childName,
+        reflectionId: target.id,
+        ...(preview ? { preview } : {}),
+        createdAt: now,
+      };
+
+      setData((prev) => ({
+        ...prev,
+        reflections: prev.reflections.map((r) => (r.id === id ? updated : r)),
+        notifications: prependNotification(prev.notifications, notif),
+      }));
+      if (activeFacilityId) {
+        void saveReflectionAndNotification(activeFacilityId, updated, notif).catch(
+          (err) => console.error('Failed to update reflection:', err)
+        );
+      }
+      markLocalRevision();
     },
-    [mutateData]
+    [activeFacilityId, markLocalRevision]
   );
 
   const deleteReflection = useCallback(
     (id: string) => {
-      mutateData((prev) => ({
+      const notifIds = dataRef.current.notifications
+        .filter((n) => n.reflectionId === id)
+        .map((n) => n.id);
+      setData((prev) => ({
         ...prev,
         reflections: prev.reflections.filter((r) => r.id !== id),
-        notifications: (prev.notifications ?? []).filter(
-          (n) => n.reflectionId !== id
-        ),
+        notifications: prev.notifications.filter((n) => n.reflectionId !== id),
       }));
+      if (activeFacilityId) {
+        void deleteReflectionAndNotifications(activeFacilityId, id, notifIds).catch(
+          (err) => console.error('Failed to delete reflection:', err)
+        );
+      }
+      markLocalRevision();
     },
-    [mutateData]
+    [activeFacilityId, markLocalRevision]
   );
 
   const addSecretEntry = useCallback(
@@ -719,23 +1348,87 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
         createdAt: iso,
         updatedAt: iso,
       };
-      mutateData((prev) => ({
+
+      const nextCount = dataRef.current.secretEntries.filter(
+        (s) => s.childId === childId
+      ).length + 1;
+
+      setData((prev) => ({
         ...prev,
         secretEntries: [entry, ...prev.secretEntries],
+        children: prev.children.map((c) =>
+          c.id === childId
+            ? { ...c, secretEntryCount: nextCount, updatedAt: iso }
+            : c
+        ),
       }));
+
+      if (activeFacilityId) {
+        const batch = writeBatch(db);
+        batch.set(
+          doc(db, 'facilities', activeFacilityId, 'secretEntries', entry.id),
+          stripUndefined(entry)
+        );
+        batch.update(doc(db, 'facilities', activeFacilityId, 'children', childId), {
+          secretEntryCount: nextCount,
+          updatedAt: iso,
+        });
+        void batch.commit().catch((err) =>
+          console.error('Failed to add secret entry:', err)
+        );
+      }
+      markLocalRevision();
       return entry;
     },
-    [mutateData]
+    [activeFacilityId, markLocalRevision]
   );
 
   const deleteSecretEntry = useCallback(
     (id: string) => {
-      mutateData((prev) => ({
+      const target = dataRef.current.secretEntries.find((s) => s.id === id);
+      const now = new Date().toISOString();
+      const nextCount = target
+        ? Math.max(
+            0,
+            dataRef.current.secretEntries.filter(
+              (s) => s.childId === target.childId && s.id !== id
+            ).length
+          )
+        : 0;
+
+      setData((prev) => ({
         ...prev,
         secretEntries: prev.secretEntries.filter((s) => s.id !== id),
+        ...(target
+          ? {
+              children: prev.children.map((c) =>
+                c.id === target.childId
+                  ? { ...c, secretEntryCount: nextCount, updatedAt: now }
+                  : c
+              ),
+            }
+          : {}),
       }));
+
+      if (activeFacilityId) {
+        const batch = writeBatch(db);
+        batch.delete(doc(db, 'facilities', activeFacilityId, 'secretEntries', id));
+        if (target) {
+          batch.update(
+            doc(db, 'facilities', activeFacilityId, 'children', target.childId),
+            {
+              secretEntryCount: nextCount,
+              updatedAt: now,
+            }
+          );
+        }
+        void batch.commit().catch((err) =>
+          console.error('Failed to delete secret entry:', err)
+        );
+      }
+      markLocalRevision();
     },
-    [mutateData]
+    [activeFacilityId, markLocalRevision]
   );
 
   const addStaffNote = useCallback(
@@ -755,7 +1448,24 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
         updatedAt: now,
         comments: [],
       };
-      mutateData((prev) => {
+      const child = dataRef.current.children.find((c) => c.id === input.childId);
+      const childName = child?.name ?? 'こども';
+      const preview = buildPreview(
+        note.handover || note.observation || note.interaction || note.freeNote
+      );
+      const notif: StaffNotification = {
+        id: generateId('notif'),
+        type: 'staff_note_created',
+        childId: input.childId,
+        childName,
+        actorName: input.authorName,
+        ...(actorStaffId ? { actorStaffId } : {}),
+        noteId: note.id,
+        ...(preview ? { preview } : {}),
+        createdAt: now,
+      };
+
+      setData((prev) => {
         const nextReadState = { ...prev.staffReadState };
         if (actorStaffId) {
           const staffMap = { ...(nextReadState[actorStaffId] ?? {}) };
@@ -764,33 +1474,30 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
             lastSeenStaffNoteAt: now,
           };
           nextReadState[actorStaffId] = staffMap;
+          persistStaffReadMarkers(
+            actorStaffId,
+            staffMap,
+            prev.noteCommentReadState[actorStaffId] ?? {},
+            prev.notificationReadState[actorStaffId] ?? {}
+          );
         }
-        const child = prev.children.find((c) => c.id === input.childId);
-        const childName = child?.name ?? 'こども';
-        const preview = buildPreview(
-          note.handover || note.observation || note.interaction || note.freeNote
-        );
-        const notif: StaffNotification = {
-          id: generateId('notif'),
-          type: 'staff_note_created',
-          childId: input.childId,
-          childName,
-          actorName: input.authorName,
-          ...(actorStaffId ? { actorStaffId } : {}),
-          noteId: note.id,
-          ...(preview ? { preview } : {}),
-          createdAt: now,
-        };
         return {
           ...prev,
           staffNotes: [note, ...prev.staffNotes],
           staffReadState: nextReadState,
-          notifications: prependNotification(prev.notifications ?? [], notif),
+          notifications: prependNotification(prev.notifications, notif),
         };
       });
+
+      if (activeFacilityId) {
+        void saveStaffNoteAndNotification(activeFacilityId, note, notif).catch(
+          (err) => console.error('Failed to save staff note:', err)
+        );
+      }
+      markLocalRevision();
       return note;
     },
-    [mutateData]
+    [activeFacilityId, markLocalRevision, persistStaffReadMarkers]
   );
 
   const updateStaffNote = useCallback(
@@ -800,57 +1507,70 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
       actorStaffId?: string
     ) => {
       const now = new Date().toISOString();
-      mutateData((prev) => {
-        const targetNote = prev.staffNotes.find((n) => n.id === id);
+      const targetNote = dataRef.current.staffNotes.find((n) => n.id === id);
+      if (!targetNote) return;
+
+      const updated: StaffNote = {
+        ...targetNote,
+        dateKey: input.dateKey,
+        observation: input.observation.trim(),
+        interaction: input.interaction.trim(),
+        handover: input.handover.trim(),
+        freeNote: input.freeNote.trim(),
+        updatedAt: now,
+      };
+
+      setData((prev) => {
         const nextReadState = { ...prev.staffReadState };
-        if (actorStaffId && targetNote) {
+        if (actorStaffId) {
           const staffMap = { ...(nextReadState[actorStaffId] ?? {}) };
           staffMap[targetNote.childId] = {
             ...(staffMap[targetNote.childId] ?? {}),
             lastSeenStaffNoteAt: now,
           };
           nextReadState[actorStaffId] = staffMap;
+          persistStaffReadMarkers(
+            actorStaffId,
+            staffMap,
+            prev.noteCommentReadState[actorStaffId] ?? {},
+            prev.notificationReadState[actorStaffId] ?? {}
+          );
         }
         return {
           ...prev,
-          staffNotes: prev.staffNotes.map((n) =>
-            n.id === id
-              ? {
-                  ...n,
-                  dateKey: input.dateKey,
-                  observation: input.observation.trim(),
-                  interaction: input.interaction.trim(),
-                  handover: input.handover.trim(),
-                  freeNote: input.freeNote.trim(),
-                  updatedAt: now,
-                }
-              : n
-          ),
+          staffNotes: prev.staffNotes.map((n) => (n.id === id ? updated : n)),
           staffReadState: nextReadState,
         };
       });
+
+      if (activeFacilityId) {
+        void saveStaffNoteAndNotification(activeFacilityId, updated).catch((err) =>
+          console.error('Failed to update staff note:', err)
+        );
+      }
+      markLocalRevision();
     },
-    [mutateData]
+    [activeFacilityId, markLocalRevision, persistStaffReadMarkers]
   );
 
   const deleteStaffNote = useCallback(
     (id: string) => {
-      mutateData((prev) => {
-        const nextCommentReadState: typeof prev.noteCommentReadState = {};
-        for (const [staffId, noteMap] of Object.entries(prev.noteCommentReadState ?? {})) {
-          const rest = { ...noteMap };
-          delete rest[id];
-          nextCommentReadState[staffId] = rest;
-        }
-        return {
-          ...prev,
-          staffNotes: prev.staffNotes.filter((n) => n.id !== id),
-          noteCommentReadState: nextCommentReadState,
-          notifications: (prev.notifications ?? []).filter((n) => n.noteId !== id),
-        };
-      });
+      const notifIds = dataRef.current.notifications
+        .filter((n) => n.noteId === id)
+        .map((n) => n.id);
+      setData((prev) => ({
+        ...prev,
+        staffNotes: prev.staffNotes.filter((n) => n.id !== id),
+        notifications: prev.notifications.filter((n) => n.noteId !== id),
+      }));
+      if (activeFacilityId) {
+        void deleteStaffNoteAndNotifications(activeFacilityId, id, notifIds).catch(
+          (err) => console.error('Failed to delete staff note:', err)
+        );
+      }
+      markLocalRevision();
     },
-    [mutateData]
+    [activeFacilityId, markLocalRevision]
   );
 
   const addStaffNoteComment = useCallback(
@@ -862,6 +1582,9 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
     ): StaffNoteComment | null => {
       const trimmed = body.trim();
       if (!trimmed || !noteId || !authorStaffId) return null;
+      const targetNote = dataRef.current.staffNotes.find((n) => n.id === noteId);
+      if (!targetNote) return null;
+
       const now = new Date().toISOString();
       const comment: StaffNoteComment = {
         id: generateId('cmt'),
@@ -871,67 +1594,95 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
         createdAt: now,
         replies: [],
       };
-      mutateData((prev) => {
-        const targetNote = prev.staffNotes.find((n) => n.id === noteId);
-        if (!targetNote) return prev;
-        const child = prev.children.find((c) => c.id === targetNote.childId);
-        const childName = child?.name ?? 'こども';
-        const preview = buildPreview(trimmed);
-        const nextCommentReadState = { ...(prev.noteCommentReadState ?? {}) };
+
+      const updatedNote: StaffNote = {
+        ...targetNote,
+        comments: [...(targetNote.comments ?? []), comment],
+      };
+
+      const child = dataRef.current.children.find((c) => c.id === targetNote.childId);
+      const childName = child?.name ?? 'こども';
+      const preview = buildPreview(trimmed);
+      const notif: StaffNotification = {
+        id: generateId('notif'),
+        type: 'note_comment_added',
+        childId: targetNote.childId,
+        childName,
+        actorName: authorName,
+        actorStaffId: authorStaffId,
+        noteId,
+        commentId: comment.id,
+        ...(preview ? { preview } : {}),
+        createdAt: now,
+      };
+
+      setData((prev) => {
+        const nextCommentReadState = { ...prev.noteCommentReadState };
         const staffMap = { ...(nextCommentReadState[authorStaffId] ?? {}) };
         staffMap[noteId] = {
           ...(staffMap[noteId] ?? {}),
           lastSeenCommentAt: now,
         };
         nextCommentReadState[authorStaffId] = staffMap;
-
-        const notif: StaffNotification = {
-          id: generateId('notif'),
-          type: 'note_comment_added',
-          childId: targetNote.childId,
-          childName,
-          actorName: authorName,
-          actorStaffId: authorStaffId,
-          noteId,
-          commentId: comment.id,
-          ...(preview ? { preview } : {}),
-          createdAt: now,
-        };
-
+        persistStaffReadMarkers(
+          authorStaffId,
+          prev.staffReadState[authorStaffId] ?? {},
+          staffMap,
+          prev.notificationReadState[authorStaffId] ?? {}
+        );
         return {
           ...prev,
-          staffNotes: prev.staffNotes.map((n) =>
-            n.id === noteId
-              ? { ...n, comments: [...(n.comments ?? []), comment] }
-              : n
-          ),
+          staffNotes: prev.staffNotes.map((n) => (n.id === noteId ? updatedNote : n)),
           noteCommentReadState: nextCommentReadState,
-          notifications: prependNotification(prev.notifications ?? [], notif),
+          notifications: prependNotification(prev.notifications, notif),
         };
       });
+
+      if (activeFacilityId) {
+        void saveStaffNoteAndNotification(activeFacilityId, updatedNote, notif).catch(
+          (err) => console.error('Failed to add comment:', err)
+        );
+      }
+      markLocalRevision();
       return comment;
     },
-    [mutateData]
+    [activeFacilityId, markLocalRevision, persistStaffReadMarkers]
   );
 
   const deleteStaffNoteComment = useCallback(
     (noteId: string, commentId: string) => {
-      mutateData((prev) => ({
+      const targetNote = dataRef.current.staffNotes.find((n) => n.id === noteId);
+      if (!targetNote) return;
+      const updatedNote: StaffNote = {
+        ...targetNote,
+        comments: (targetNote.comments ?? []).filter((c) => c.id !== commentId),
+      };
+      const notifIds = dataRef.current.notifications
+        .filter((n) => n.commentId === commentId)
+        .map((n) => n.id);
+
+      setData((prev) => ({
         ...prev,
-        staffNotes: prev.staffNotes.map((n) =>
-          n.id === noteId
-            ? {
-                ...n,
-                comments: (n.comments ?? []).filter((c) => c.id !== commentId),
-              }
-            : n
-        ),
-        notifications: (prev.notifications ?? []).filter(
-          (n) => n.commentId !== commentId
-        ),
+        staffNotes: prev.staffNotes.map((n) => (n.id === noteId ? updatedNote : n)),
+        notifications: prev.notifications.filter((n) => n.commentId !== commentId),
       }));
+
+      if (activeFacilityId) {
+        const batch = writeBatch(db);
+        batch.set(
+          doc(db, 'facilities', activeFacilityId, 'staffNotes', noteId),
+          stripUndefined(updatedNote)
+        );
+        for (const nId of notifIds) {
+          batch.delete(doc(db, 'facilities', activeFacilityId, 'notifications', nId));
+        }
+        void batch.commit().catch((err) =>
+          console.error('Failed to delete comment:', err)
+        );
+      }
+      markLocalRevision();
     },
-    [mutateData]
+    [activeFacilityId, markLocalRevision]
   );
 
   const addStaffNoteReply = useCallback(
@@ -944,6 +1695,9 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
     ): StaffNoteReply | null => {
       const trimmed = body.trim();
       if (!trimmed || !noteId || !commentId || !authorStaffId) return null;
+      const targetNote = dataRef.current.staffNotes.find((n) => n.id === noteId);
+      if (!targetNote) return null;
+
       const now = new Date().toISOString();
       const reply: StaffNoteReply = {
         id: generateId('rep'),
@@ -952,232 +1706,291 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
         body: trimmed,
         createdAt: now,
       };
-      mutateData((prev) => {
-        const targetNote = prev.staffNotes.find((n) => n.id === noteId);
-        if (!targetNote) return prev;
-        const child = prev.children.find((c) => c.id === targetNote.childId);
-        const childName = child?.name ?? 'こども';
-        const preview = buildPreview(trimmed);
-        const nextCommentReadState = { ...(prev.noteCommentReadState ?? {}) };
+      const updatedNote: StaffNote = {
+        ...targetNote,
+        comments: (targetNote.comments ?? []).map((c) =>
+          c.id === commentId ? { ...c, replies: [...(c.replies ?? []), reply] } : c
+        ),
+      };
+
+      const child = dataRef.current.children.find((c) => c.id === targetNote.childId);
+      const childName = child?.name ?? 'こども';
+      const preview = buildPreview(trimmed);
+      const notif: StaffNotification = {
+        id: generateId('notif'),
+        type: 'note_reply_added',
+        childId: targetNote.childId,
+        childName,
+        actorName: authorName,
+        actorStaffId: authorStaffId,
+        noteId,
+        commentId,
+        replyId: reply.id,
+        ...(preview ? { preview } : {}),
+        createdAt: now,
+      };
+
+      setData((prev) => {
+        const nextCommentReadState = { ...prev.noteCommentReadState };
         const staffMap = { ...(nextCommentReadState[authorStaffId] ?? {}) };
         staffMap[noteId] = {
           ...(staffMap[noteId] ?? {}),
           lastSeenReplyAt: now,
         };
         nextCommentReadState[authorStaffId] = staffMap;
-
-        const notif: StaffNotification = {
-          id: generateId('notif'),
-          type: 'note_reply_added',
-          childId: targetNote.childId,
-          childName,
-          actorName: authorName,
-          actorStaffId: authorStaffId,
-          noteId,
-          commentId,
-          replyId: reply.id,
-          ...(preview ? { preview } : {}),
-          createdAt: now,
-        };
-
+        persistStaffReadMarkers(
+          authorStaffId,
+          prev.staffReadState[authorStaffId] ?? {},
+          staffMap,
+          prev.notificationReadState[authorStaffId] ?? {}
+        );
         return {
           ...prev,
-          staffNotes: prev.staffNotes.map((n) =>
-            n.id === noteId
-              ? {
-                  ...n,
-                  comments: (n.comments ?? []).map((c) =>
-                    c.id === commentId
-                      ? { ...c, replies: [...(c.replies ?? []), reply] }
-                      : c
-                  ),
-                }
-              : n
-          ),
+          staffNotes: prev.staffNotes.map((n) => (n.id === noteId ? updatedNote : n)),
           noteCommentReadState: nextCommentReadState,
-          notifications: prependNotification(prev.notifications ?? [], notif),
+          notifications: prependNotification(prev.notifications, notif),
         };
       });
+
+      if (activeFacilityId) {
+        void saveStaffNoteAndNotification(activeFacilityId, updatedNote, notif).catch(
+          (err) => console.error('Failed to add reply:', err)
+        );
+      }
+      markLocalRevision();
       return reply;
     },
-    [mutateData]
+    [activeFacilityId, markLocalRevision, persistStaffReadMarkers]
   );
 
   const deleteStaffNoteReply = useCallback(
     (noteId: string, commentId: string, replyId: string) => {
-      mutateData((prev) => ({
+      const targetNote = dataRef.current.staffNotes.find((n) => n.id === noteId);
+      if (!targetNote) return;
+      const updatedNote: StaffNote = {
+        ...targetNote,
+        comments: (targetNote.comments ?? []).map((c) =>
+          c.id === commentId
+            ? { ...c, replies: (c.replies ?? []).filter((r) => r.id !== replyId) }
+            : c
+        ),
+      };
+      const notifIds = dataRef.current.notifications
+        .filter((n) => n.replyId === replyId)
+        .map((n) => n.id);
+
+      setData((prev) => ({
         ...prev,
-        staffNotes: prev.staffNotes.map((n) =>
-          n.id === noteId
-            ? {
-                ...n,
-                comments: (n.comments ?? []).map((c) =>
-                  c.id === commentId
-                    ? {
-                        ...c,
-                        replies: (c.replies ?? []).filter((r) => r.id !== replyId),
-                      }
-                    : c
-                ),
-              }
-            : n
-        ),
-        notifications: (prev.notifications ?? []).filter(
-          (n) => n.replyId !== replyId
-        ),
+        staffNotes: prev.staffNotes.map((n) => (n.id === noteId ? updatedNote : n)),
+        notifications: prev.notifications.filter((n) => n.replyId !== replyId),
       }));
+
+      if (activeFacilityId) {
+        const batch = writeBatch(db);
+        batch.set(
+          doc(db, 'facilities', activeFacilityId, 'staffNotes', noteId),
+          stripUndefined(updatedNote)
+        );
+        for (const nId of notifIds) {
+          batch.delete(doc(db, 'facilities', activeFacilityId, 'notifications', nId));
+        }
+        void batch.commit().catch((err) =>
+          console.error('Failed to delete reply:', err)
+        );
+      }
+      markLocalRevision();
     },
-    [mutateData]
+    [activeFacilityId, markLocalRevision]
   );
 
   const markChildReflectionsRead = useCallback(
     (staffId: string, childId: string, latestTimestamp: string) => {
       if (!staffId || !childId || !latestTimestamp) return;
-      setData((prev) => {
-        const current = prev.staffReadState[staffId]?.[childId]?.lastSeenReflectionAt ?? '';
-        if (current >= latestTimestamp) return prev;
-        return {
-          ...prev,
-          staffReadState: {
-            ...prev.staffReadState,
-            [staffId]: {
-              ...(prev.staffReadState[staffId] ?? {}),
-              [childId]: {
-                ...(prev.staffReadState[staffId]?.[childId] ?? {}),
-                lastSeenReflectionAt: latestTimestamp,
-              },
-            },
-          },
-        };
-      });
+      const cur = dataRef.current;
+      const currentSeen = cur.staffReadState[staffId]?.[childId]?.lastSeenReflectionAt ?? '';
+      if (currentSeen >= latestTimestamp) return;
+
+      const nextChildMap = {
+        ...(cur.staffReadState[staffId] ?? {}),
+        [childId]: {
+          ...(cur.staffReadState[staffId]?.[childId] ?? {}),
+          lastSeenReflectionAt: latestTimestamp,
+        },
+      };
+
+      setData((prev) => ({
+        ...prev,
+        staffReadState: {
+          ...prev.staffReadState,
+          [staffId]: nextChildMap,
+        },
+      }));
+      persistStaffReadMarkers(
+        staffId,
+        nextChildMap,
+        cur.noteCommentReadState[staffId] ?? {},
+        cur.notificationReadState[staffId] ?? {}
+      );
     },
-    []
+    [persistStaffReadMarkers]
   );
 
   const markChildStaffNotesRead = useCallback(
     (staffId: string, childId: string, latestTimestamp: string) => {
       if (!staffId || !childId || !latestTimestamp) return;
-      setData((prev) => {
-        const current = prev.staffReadState[staffId]?.[childId]?.lastSeenStaffNoteAt ?? '';
-        if (current >= latestTimestamp) return prev;
-        return {
-          ...prev,
-          staffReadState: {
-            ...prev.staffReadState,
-            [staffId]: {
-              ...(prev.staffReadState[staffId] ?? {}),
-              [childId]: {
-                ...(prev.staffReadState[staffId]?.[childId] ?? {}),
-                lastSeenStaffNoteAt: latestTimestamp,
-              },
-            },
-          },
-        };
-      });
+      const cur = dataRef.current;
+      const currentSeen = cur.staffReadState[staffId]?.[childId]?.lastSeenStaffNoteAt ?? '';
+      if (currentSeen >= latestTimestamp) return;
+
+      const nextChildMap = {
+        ...(cur.staffReadState[staffId] ?? {}),
+        [childId]: {
+          ...(cur.staffReadState[staffId]?.[childId] ?? {}),
+          lastSeenStaffNoteAt: latestTimestamp,
+        },
+      };
+
+      setData((prev) => ({
+        ...prev,
+        staffReadState: {
+          ...prev.staffReadState,
+          [staffId]: nextChildMap,
+        },
+      }));
+      persistStaffReadMarkers(
+        staffId,
+        nextChildMap,
+        cur.noteCommentReadState[staffId] ?? {},
+        cur.notificationReadState[staffId] ?? {}
+      );
     },
-    []
+    [persistStaffReadMarkers]
   );
 
   const markNoteCommentsAndRepliesRead = useCallback(
     (staffId: string, noteId: string) => {
       if (!staffId || !noteId) return;
-      mutateData((prev) => {
-        const note = prev.staffNotes.find((n) => n.id === noteId);
-        if (!note) return prev;
-        let latestComment = '';
-        let latestReply = '';
-        for (const comment of note.comments ?? []) {
-          if (comment.authorStaffId !== staffId && comment.createdAt > latestComment) {
-            latestComment = comment.createdAt;
-          }
-          for (const reply of comment.replies ?? []) {
-            if (reply.authorStaffId !== staffId && reply.createdAt > latestReply) {
-              latestReply = reply.createdAt;
-            }
+      const cur = dataRef.current;
+      const note = cur.staffNotes.find((n) => n.id === noteId);
+      if (!note) return;
+
+      let latestComment = '';
+      let latestReply = '';
+      for (const comment of note.comments ?? []) {
+        if (comment.authorStaffId !== staffId && comment.createdAt > latestComment) {
+          latestComment = comment.createdAt;
+        }
+        for (const reply of comment.replies ?? []) {
+          if (reply.authorStaffId !== staffId && reply.createdAt > latestReply) {
+            latestReply = reply.createdAt;
           }
         }
-        const existing = prev.noteCommentReadState?.[staffId]?.[noteId] ?? {};
-        const nextCommentSeen =
-          latestComment && (!existing.lastSeenCommentAt || latestComment > existing.lastSeenCommentAt)
-            ? latestComment
-            : existing.lastSeenCommentAt;
-        const nextReplySeen =
-          latestReply && (!existing.lastSeenReplyAt || latestReply > existing.lastSeenReplyAt)
-            ? latestReply
-            : existing.lastSeenReplyAt;
-        if (
-          nextCommentSeen === existing.lastSeenCommentAt &&
-          nextReplySeen === existing.lastSeenReplyAt
-        ) {
-          return prev;
-        }
-        return {
-          ...prev,
-          noteCommentReadState: {
-            ...(prev.noteCommentReadState ?? {}),
-            [staffId]: {
-              ...(prev.noteCommentReadState?.[staffId] ?? {}),
-              [noteId]: {
-                ...(nextCommentSeen ? { lastSeenCommentAt: nextCommentSeen } : {}),
-                ...(nextReplySeen ? { lastSeenReplyAt: nextReplySeen } : {}),
-              },
-            },
-          },
-        };
-      });
+      }
+
+      const existing = cur.noteCommentReadState[staffId]?.[noteId] ?? {};
+      const nextCommentSeen =
+        latestComment &&
+        (!existing.lastSeenCommentAt || latestComment > existing.lastSeenCommentAt)
+          ? latestComment
+          : existing.lastSeenCommentAt;
+      const nextReplySeen =
+        latestReply && (!existing.lastSeenReplyAt || latestReply > existing.lastSeenReplyAt)
+          ? latestReply
+          : existing.lastSeenReplyAt;
+
+      if (
+        nextCommentSeen === existing.lastSeenCommentAt &&
+        nextReplySeen === existing.lastSeenReplyAt
+      ) {
+        return;
+      }
+
+      const nextCommentMap = {
+        ...(cur.noteCommentReadState[staffId] ?? {}),
+        [noteId]: {
+          ...(nextCommentSeen ? { lastSeenCommentAt: nextCommentSeen } : {}),
+          ...(nextReplySeen ? { lastSeenReplyAt: nextReplySeen } : {}),
+        },
+      };
+
+      setData((prev) => ({
+        ...prev,
+        noteCommentReadState: {
+          ...prev.noteCommentReadState,
+          [staffId]: nextCommentMap,
+        },
+      }));
+      persistStaffReadMarkers(
+        staffId,
+        cur.staffReadState[staffId] ?? {},
+        nextCommentMap,
+        cur.notificationReadState[staffId] ?? {}
+      );
     },
-    [mutateData]
+    [persistStaffReadMarkers]
   );
 
   const markNotificationRead = useCallback(
     (staffId: string, notificationId: string) => {
       if (!staffId || !notificationId) return;
+      const cur = dataRef.current;
+      if (cur.notificationReadState[staffId]?.[notificationId]) return;
+
       const now = new Date().toISOString();
-      mutateData((prev) => {
-        if (prev.notificationReadState?.[staffId]?.[notificationId]) {
-          return prev;
-        }
-        return {
-          ...prev,
-          notificationReadState: {
-            ...(prev.notificationReadState ?? {}),
-            [staffId]: {
-              ...(prev.notificationReadState?.[staffId] ?? {}),
-              [notificationId]: now,
-            },
-          },
-        };
-      });
+      const nextNotifMap = {
+        ...(cur.notificationReadState[staffId] ?? {}),
+        [notificationId]: now,
+      };
+      setData((prev) => ({
+        ...prev,
+        notificationReadState: {
+          ...prev.notificationReadState,
+          [staffId]: nextNotifMap,
+        },
+      }));
+      persistStaffReadMarkers(
+        staffId,
+        cur.staffReadState[staffId] ?? {},
+        cur.noteCommentReadState[staffId] ?? {},
+        nextNotifMap
+      );
     },
-    [mutateData]
+    [persistStaffReadMarkers]
   );
 
   const markAllNotificationsRead = useCallback(
     (staffId: string) => {
       if (!staffId) return;
+      const cur = dataRef.current;
       const now = new Date().toISOString();
-      mutateData((prev) => {
-        const existing = prev.notificationReadState?.[staffId] ?? {};
-        const nextMap = { ...existing };
-        let changed = false;
-        for (const notif of prev.notifications ?? []) {
-          if (notif.actorStaffId && notif.actorStaffId === staffId) continue;
-          if (!nextMap[notif.id]) {
-            nextMap[notif.id] = now;
-            changed = true;
-          }
+      const existing = cur.notificationReadState[staffId] ?? {};
+      const nextNotifMap = { ...existing };
+      let changed = false;
+
+      for (const notif of cur.notifications) {
+        if (notif.actorStaffId && notif.actorStaffId === staffId) continue;
+        if (!nextNotifMap[notif.id]) {
+          nextNotifMap[notif.id] = now;
+          changed = true;
         }
-        if (!changed) return prev;
-        return {
-          ...prev,
-          notificationReadState: {
-            ...(prev.notificationReadState ?? {}),
-            [staffId]: nextMap,
-          },
-        };
-      });
+      }
+      if (!changed) return;
+
+      setData((prev) => ({
+        ...prev,
+        notificationReadState: {
+          ...prev.notificationReadState,
+          [staffId]: nextNotifMap,
+        },
+      }));
+      persistStaffReadMarkers(
+        staffId,
+        cur.staffReadState[staffId] ?? {},
+        cur.noteCommentReadState[staffId] ?? {},
+        nextNotifMap
+      );
     },
-    [mutateData]
+    [persistStaffReadMarkers]
   );
 
   const recordSecretAccessLog = useCallback(
@@ -1191,132 +2004,147 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
         id: generateId('log'),
         childId,
         childName,
+        staffUid: currentStaffRef.current?.id,
         staffName,
         reason: reason.trim(),
         accessedAt: new Date().toISOString(),
       };
-      mutateData((prev) => ({
+      setData((prev) => ({
         ...prev,
         secretAccessLogs: [log, ...prev.secretAccessLogs],
       }));
+      if (activeFacilityId) {
+        void setDoc(
+          doc(db, 'facilities', activeFacilityId, 'secretAccessLogs', log.id),
+          stripUndefined(log)
+        ).catch((err) => console.error('Failed to record access log:', err));
+      }
       return log;
     },
-    [mutateData]
+    [activeFacilityId]
   );
 
   const addStaffMember = useCallback(
-    (name: string, password: string, affiliationId?: string): StaffMember | null => {
-      const trimmed = name.trim();
-      const trimmedPw = password.trim();
-      if (!trimmed || !trimmedPw) return null;
-      const cleanAffiliationId =
-        affiliationId && affiliationId.trim().length > 0 ? affiliationId : undefined;
-      const member: StaffMember = {
-        id: generateId('staff'),
-        name: trimmed,
-        password: trimmedPw,
-        ...(cleanAffiliationId !== undefined ? { affiliationId: cleanAffiliationId } : {}),
-      };
-      mutateData((prev) => {
-        if (prev.staffMembers.some((s) => s.name === trimmed)) {
-          return prev;
-        }
+    async (
+      name: string,
+      email: string,
+      password: string,
+      affiliationId?: string,
+      role: StaffRole = 'staff'
+    ): Promise<StaffMember | null> => {
+      const fac = facilityRef.current;
+      if (!fac) {
+        throw new Error('施設情報が見つかりません。');
+      }
+      const trimmedName = name.trim();
+      const trimmedEmail = email.trim();
+      if (!trimmedName || !trimmedEmail || !password) return null;
+
+      const uid = await createStaffAuthAccount(trimmedEmail, password);
+      const member = await createStaffMemberInFirestore({
+        facilityId: fac.id,
+        uid,
+        name: trimmedName,
+        email: trimmedEmail,
+        role,
+        affiliationId: affiliationId?.trim() || undefined,
+      });
+      setData((prev) => {
+        if (prev.staffMembers.some((s) => s.id === member.id)) return prev;
         return {
           ...prev,
           staffMembers: [...prev.staffMembers, member],
         };
       });
+      markLocalRevision();
       return member;
     },
-    [mutateData]
+    [markLocalRevision]
   );
 
   const updateStaffMember = useCallback(
-    (
+    async (
       id: string,
-      updates: { name: string; affiliationId?: string; password?: string }
+      updates: { name: string; affiliationId?: string; role?: StaffRole }
     ) => {
-      const trimmedName = updates.name.trim();
-      if (!trimmedName) return;
-      const cleanAffiliationId =
-        updates.affiliationId && updates.affiliationId.trim().length > 0
-          ? updates.affiliationId
-          : undefined;
-      const trimmedPw = updates.password?.trim() ?? '';
+      const fac = facilityRef.current;
+      const existing = dataRef.current.staffMembers.find((s) => s.id === id);
+      if (!fac || !existing || !updates.name.trim()) return;
 
-      mutateData((prev) => ({
-        ...prev,
-        staffMembers: prev.staffMembers.map((s) => {
-          if (s.id !== id) return s;
-          const next: StaffMember = {
-            ...s,
-            name: trimmedName,
-            password: trimmedPw.length > 0 ? trimmedPw : s.password,
-          };
-          if (cleanAffiliationId !== undefined) {
-            next.affiliationId = cleanAffiliationId;
-          } else {
-            delete next.affiliationId;
-          }
-          return next;
-        }),
-      }));
+      await updateStaffMemberInFirestore({
+        facilityId: fac.id,
+        staffUid: id,
+        currentMember: existing,
+        name: updates.name,
+        affiliationId: updates.affiliationId,
+        role: updates.role,
+      });
+      markLocalRevision();
     },
-    [mutateData]
+    [markLocalRevision]
   );
 
-  const updateStaffPassword = useCallback(
-    (id: string, nextPassword: string) => {
-      const trimmedPw = nextPassword.trim();
-      if (!trimmedPw) return;
-      mutateData((prev) => ({
-        ...prev,
-        staffMembers: prev.staffMembers.map((s) =>
-          s.id === id ? { ...s, password: trimmedPw } : s
-        ),
-      }));
-    },
-    [mutateData]
-  );
+  const sendStaffPasswordResetEmail = useCallback(async (email: string) => {
+    await sendStaffPasswordReset(email);
+  }, []);
 
   const removeStaffMember = useCallback(
-    (id: string) => {
-      mutateData((prev) => {
-        if (prev.staffMembers.length <= 1) return prev;
-        return {
-          ...prev,
-          staffMembers: prev.staffMembers.filter((s) => s.id !== id),
-        };
-      });
+    async (id: string) => {
+      const fac = facilityRef.current;
+      if (!fac) return;
+      if (dataRef.current.staffMembers.length <= 1) return;
+      if (currentStaffRef.current?.id === id) return;
+      await deleteStaffMemberInFirestore(fac.id, id);
+      markLocalRevision();
     },
-    [mutateData]
+    [markLocalRevision]
   );
 
-  const resetAllDataEmpty = useCallback(() => {
-    mutateData((prev) => ({
-      schemaVersion: 1,
-      affiliations: [],
-      children: [],
-      reflections: [],
-      secretEntries: [],
-      staffNotes: [],
-      secretAccessLogs: [],
-      staffMembers: prev.staffMembers.map((m) => {
-        const next = { ...m };
-        delete next.affiliationId;
-        return next;
-      }),
-      staffReadState: {},
-      noteCommentReadState: {},
-      notifications: [],
-      notificationReadState: {},
-    }));
-  }, [mutateData]);
+  const resetAllDataEmpty = useCallback(async () => {
+    const fac = facilityRef.current;
+    if (!fac) return;
+    await resetFacilityDataInFirestore(fac.id, dataRef.current.staffMembers);
+    markLocalRevision();
+  }, [markLocalRevision]);
+
+  const restoreFromDriveData = useCallback(
+    async (nextData: AppDataState) => {
+      const fac = facilityRef.current;
+      const staff = currentStaffRef.current;
+      if (!fac || !staff) {
+        throw new Error('復元を実行する施設または職員情報が見つかりません。');
+      }
+      await writeRestoredDataToFirestore({
+        facilityId: fac.id,
+        staffUid: staff.id,
+        existingStaffMembers: dataRef.current.staffMembers,
+        restored: nextData,
+      });
+      setHasPendingSync(false);
+    },
+    []
+  );
 
   const value: AppDataContextType = {
     data,
     dataRevision,
     hasPendingSync,
+    authReady,
+    facility,
+    currentStaff,
+    kioskFacility,
+    kioskActiveChildId,
+    legacyLocalData,
+    registerFacilityAndAdmin,
+    loginStaff,
+    logoutStaff,
+    connectKioskFacility,
+    enterKioskChild,
+    exitKioskChild,
+    disconnectKioskFacility,
+    unlockChildSecretEntries,
+    lockChildSecretEntries,
+    migrateLegacyLocalStorage,
     addChild,
     updateChildProfile,
     deleteChild,
@@ -1345,7 +2173,7 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
     recordSecretAccessLog,
     addStaffMember,
     updateStaffMember,
-    updateStaffPassword,
+    sendStaffPasswordResetEmail,
     removeStaffMember,
     resetAllDataEmpty,
     restoreFromDriveData,

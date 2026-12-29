@@ -1,0 +1,864 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following Cloud Firestore
+// data structures for "こころの星空ノート" (kokoro-hoshizora-note):
+//
+// Collection: facilityCodes/{code}
+// Document ID: facilityCode (string, 1..64 chars)
+// Fields:
+//   - facilityId: string (required, 1..128 chars)
+//   - facilityName: string (required, non-empty, <= 200 chars)
+//   - createdAt: string (required, non-empty, <= 64 chars)
+//
+// Collection: userProfiles/{uid}
+// Document ID: Firebase Auth UID (non-anonymous)
+// Fields:
+//   - uid: string (required, immutable, == uid)
+//   - facilityId: string (required, immutable, 1..128 chars)
+//   - name: string (required, non-empty, <= 100 chars)
+//   - email: string (required, valid email, <= 254 chars)
+//   - role: string (required, 'admin' | 'staff')
+//   - affiliationId: string | null (optional, <= 128 chars)
+//   - createdAt: string (required, immutable, non-empty, <= 64 chars)
+//
+// Collection: facilities/{facilityId}
+// Document ID: facilityId
+// Fields:
+//   - id: string (required, immutable, == facilityId)
+//   - name: string (required, non-empty, <= 200 chars)
+//   - facilityCode: string (required, immutable, non-empty, <= 64 chars)
+//   - createdAt: string (required, immutable, non-empty, <= 64 chars)
+//   - createdByUid: string (required, immutable, 1..128 chars)
+//
+// Subcollection: facilities/{facilityId}/kioskSessions/{anonUid}
+// Document ID: Anonymous Firebase Auth UID
+// Fields:
+//   - uid: string (required, immutable, == anonUid)
+//   - facilityId: string (required, immutable, == facilityId)
+//   - facilityCode: string (required, matches facilityCodes/{code} for facilityId)
+//   - activeChildId: string | null (required, if non-null must match child passcode)
+//   - passcodeAttempt: list<string> (required, <= 20 items)
+//   - verifiedAt: string | null (required, <= 64 chars when string)
+//   - updatedAt: string (required, non-empty, <= 64 chars)
+//
+// Subcollection: facilities/{facilityId}/affiliations/{affiliationId}
+// Fields:
+//   - id: string (required, immutable, == affiliationId)
+//   - name: string (required, non-empty, <= 100 chars)
+//   - createdAt: string (optional, immutable, <= 64 chars)
+//   - updatedAt: string (optional, <= 64 chars)
+//
+// Subcollection: facilities/{facilityId}/staffMembers/{staffUid}
+// Fields:
+//   - uid: string (optional, immutable, == staffUid)
+//   - id: string (optional, immutable, == staffUid)
+//   - facilityId: string (optional, immutable, == facilityId)
+//   - name: string (required, non-empty, <= 100 chars)
+//   - email: string | null (optional, valid email, <= 254 chars)
+//   - role: string (required, 'admin' | 'staff')
+//   - affiliationId: string | null (optional, <= 128 chars)
+//   - createdAt: string (optional, immutable, <= 64 chars)
+//   - updatedAt: string (optional, <= 64 chars)
+//
+// Subcollection: facilities/{facilityId}/children/{childId}
+// Fields:
+//   - id: string (required, immutable, == childId)
+//   - name: string (required, non-empty, <= 100 chars)
+//   - gradeLabel: string (required, <= 50 chars)
+//   - preschoolAge: int | null (optional, 0..5)
+//   - gradeBaseFiscalYear: int | null (optional, 2000..2100)
+//   - affiliationId: string | null (optional, <= 128 chars)
+//   - passcode: list<string> (required, 1..10 items)
+//   - customFeelings: list<string> (required, <= 50 items)
+//   - secretEntryCount: int (optional, 0..100000)
+//   - createdAt: string (required, immutable, <= 64 chars)
+//   - updatedAt: string (required, <= 64 chars)
+//   - isSample: bool (optional)
+//
+// Subcollection: facilities/{facilityId}/reflections/{reflectionId}
+// Fields:
+//   - id: string (required, immutable, == reflectionId)
+//   - childId: string (required, immutable, 1..128 chars)
+//   - recordedAt: string (required, <= 64 chars)
+//   - dateKey: string (required, <= 32 chars)
+//   - depth: string (required, 'light' | 'normal' | 'deep')
+//   - weathers: list (required, <= 20 items)
+//   - feelings: list (required, <= 50 items)
+//   - scenes: list (required, <= 20 items)
+//   - sceneNote: string (required, <= 2000 chars)
+//   - bodyFeelings: list (required, <= 20 items)
+//   - bodyNote: string (required, <= 2000 chars)
+//   - innerPrompt: string (required, <= 500 chars)
+//   - innerAnswer: string (required, <= 5000 chars)
+//   - helpOrShowTags: list (required, <= 20 items)
+//   - helpOrShowNote: string (required, <= 2000 chars)
+//   - tomorrowWishTags: list (required, <= 20 items)
+//   - tomorrowWishNote: string (required, <= 2000 chars)
+//   - freeNote: string (required, <= 5000 chars)
+//   - createdAt: string (required, immutable, <= 64 chars)
+//   - updatedAt: string (required, <= 64 chars)
+//   - isSample: bool (optional)
+//
+// Subcollection: facilities/{facilityId}/secretEntries/{entryId}
+// Fields:
+//   - id: string (required, immutable, == entryId)
+//   - childId: string (required, immutable, 1..128 chars)
+//   - recordedAt: string (required, <= 64 chars)
+//   - dateKey: string (required, <= 32 chars)
+//   - title: string (required, <= 200 chars)
+//   - body: string (required, non-empty, <= 10000 chars)
+//   - feelingTag: string | null (optional, <= 100 chars)
+//   - createdAt: string (required, immutable, <= 64 chars)
+//   - updatedAt: string (required, <= 64 chars)
+//   - isSample: bool (optional)
+//
+// Subcollection: facilities/{facilityId}/secretAccessGrants/{grantId}
+// Document ID: staffUid + '_' + childId
+// Fields:
+//   - staffUid: string (required, immutable, == request.auth.uid)
+//   - childId: string (required, immutable, 1..128 chars)
+//   - reason: string (required, non-empty, <= 1000 chars)
+//   - logId: string (required, 1..128 chars, matches atomic secretAccessLogs doc)
+//   - grantedAt: string (optional, <= 64 chars)
+//   - createdAt: string (optional, immutable, <= 64 chars)
+//   - updatedAt: string (optional, <= 64 chars)
+//
+// Subcollection: facilities/{facilityId}/secretAccessLogs/{logId}
+// Fields (append-only):
+//   - id: string (required, == logId)
+//   - childId: string (required, 1..128 chars)
+//   - childName: string (required, non-empty, <= 100 chars)
+//   - staffUid: string (required, == request.auth.uid)
+//   - staffName: string (required, non-empty, <= 100 chars)
+//   - reason: string (required, non-empty, <= 1000 chars)
+//   - accessedAt: string (required, non-empty, <= 64 chars)
+//   - isSample: bool (optional)
+//
+// Subcollection: facilities/{facilityId}/staffNotes/{noteId}
+// Fields:
+//   - id: string (required, immutable, == noteId)
+//   - childId: string (required, immutable, 1..128 chars)
+//   - dateKey: string (required, <= 32 chars)
+//   - authorStaffId: string | null (optional, immutable, <= 128 chars)
+//   - authorName: string (required, non-empty, <= 100 chars)
+//   - observation: string (required, <= 10000 chars)
+//   - interaction: string (required, <= 10000 chars)
+//   - handover: string (required, <= 10000 chars)
+//   - freeNote: string (required, <= 10000 chars)
+//   - createdAt: string (required, immutable, <= 64 chars)
+//   - updatedAt: string (required, <= 64 chars)
+//   - comments: list (optional, <= 200 items)
+//   - isSample: bool (optional)
+//
+// Subcollection: facilities/{facilityId}/notifications/{notifId}
+// Fields:
+//   - id: string (required, == notifId)
+//   - type: string (required, StaffNotificationType)
+//   - childId: string (required, 1..128 chars)
+//   - childName: string (required, non-empty, <= 100 chars)
+//   - actorName: string (required, non-empty, <= 100 chars)
+//   - actorStaffId: string | null (optional, <= 128 chars)
+//   - noteId: string | null (optional, <= 128 chars)
+//   - reflectionId: string | null (optional, <= 128 chars)
+//   - commentId: string | null (optional, <= 128 chars)
+//   - replyId: string | null (optional, <= 128 chars)
+//   - preview: string | null (optional, <= 200 chars)
+//   - createdAt: string (required, non-empty, <= 64 chars)
+//
+// Subcollection: facilities/{facilityId}/staffReadStates/{staffUid}
+// Fields:
+//   - staffUid: string (optional, immutable, == staffUid)
+//   - uid: string (optional, immutable, == staffUid)
+//   - staffReadState: map (optional, <= 500 entries)
+//   - childReadState: map (optional, <= 500 entries)
+//   - noteCommentReadState: map (optional, <= 1000 entries)
+//   - notificationReadState: map (optional, <= 1000 entries)
+//   - updatedAt: string (optional, <= 64 chars)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isNonAnonAuth() {
+      return isAuthenticated() &&
+             request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
+    function isAnonAuth() {
+      return isAuthenticated() &&
+             request.auth.token.firebase.sign_in_provider == 'anonymous';
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == resource.data.uid;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.trim().size() > 0 && val.size() <= maxLen;
+    }
+
+    function isBoundedString(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+             email.size() <= 254 &&
+             email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidOptionalStringOrNull(data, field, maxLen) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidOptionalBool(data, field) {
+      return !(field in data) || data[field] is bool;
+    }
+
+    function isValidList(listVal, maxSize) {
+      return listVal is list && listVal.size() <= maxSize;
+    }
+
+    // ===============================================================
+    // Authority & Tenant Scoping Helpers
+    // ===============================================================
+
+    function userProfilePath() {
+      return /databases/$(database)/documents/userProfiles/$(request.auth.uid);
+    }
+
+    function facilityPath(facilityId) {
+      return /databases/$(database)/documents/facilities/$(facilityId);
+    }
+
+    function childPath(facilityId, childId) {
+      return /databases/$(database)/documents/facilities/$(facilityId)/children/$(childId);
+    }
+
+    function kioskSessionPath(facilityId) {
+      return /databases/$(database)/documents/facilities/$(facilityId)/kioskSessions/$(request.auth.uid);
+    }
+
+    function isStaffOfFacility(facilityId) {
+      return isNonAnonAuth() &&
+             exists(userProfilePath()) &&
+             get(userProfilePath()).data.facilityId == facilityId &&
+             get(userProfilePath()).data.role in ['admin', 'staff'];
+    }
+
+    function isFacilityAdmin(facilityId) {
+      return isNonAnonAuth() &&
+             exists(userProfilePath()) &&
+             get(userProfilePath()).data.facilityId == facilityId &&
+             get(userProfilePath()).data.role == 'admin';
+    }
+
+    function isKioskBoundToFacility(facilityId) {
+      return isAnonAuth() &&
+             exists(kioskSessionPath(facilityId)) &&
+             get(kioskSessionPath(facilityId)).data.facilityId == facilityId;
+    }
+
+    function isKioskActiveChild(facilityId, childId) {
+      return isKioskBoundToFacility(facilityId) &&
+             childId is string &&
+             childId.size() > 0 &&
+             get(kioskSessionPath(facilityId)).data.activeChildId == childId;
+    }
+
+    function isStaffEligibleForSecret(facilityId, childId) {
+      return isNonAnonAuth() &&
+             exists(userProfilePath()) &&
+             get(userProfilePath()).data.facilityId == facilityId &&
+             get(userProfilePath()).data.role in ['admin', 'staff'] &&
+             (
+               get(userProfilePath()).data.role == 'admin' ||
+               (
+                 childId is string &&
+                 childId.size() > 0 &&
+                 exists(childPath(facilityId, childId)) &&
+                 (
+                   !('affiliationId' in get(childPath(facilityId, childId)).data) ||
+                   get(childPath(facilityId, childId)).data.affiliationId == null ||
+                   get(childPath(facilityId, childId)).data.affiliationId == '' ||
+                   (
+                     'affiliationId' in get(userProfilePath()).data &&
+                     get(userProfilePath()).data.affiliationId is string &&
+                     get(userProfilePath()).data.affiliationId == get(childPath(facilityId, childId)).data.affiliationId
+                   )
+                 )
+               )
+             );
+    }
+
+    // ===============================================================
+    // Domain Validators (Called in BOTH create and update)
+    // ===============================================================
+
+    function isValidFacilityCode(data) {
+      return hasOnlyAllowedFields(['facilityId', 'facilityName', 'createdAt']) &&
+             hasRequiredFields(['facilityId', 'facilityName', 'createdAt']) &&
+             isNonEmptyString(data.facilityId, 128) &&
+             isNonEmptyString(data.facilityName, 200) &&
+             isNonEmptyString(data.createdAt, 64);
+    }
+
+    function isValidUserProfile(data, uid) {
+      return hasOnlyAllowedFields(['uid', 'facilityId', 'name', 'email', 'role', 'affiliationId', 'createdAt']) &&
+             hasRequiredFields(['uid', 'facilityId', 'name', 'email', 'role', 'createdAt']) &&
+             isNonEmptyString(data.uid, 128) &&
+             data.uid == uid &&
+             isNonEmptyString(data.facilityId, 128) &&
+             isNonEmptyString(data.name, 100) &&
+             isValidEmail(data.email) &&
+             data.role in ['admin', 'staff'] &&
+             isValidOptionalStringOrNull(data, 'affiliationId', 128) &&
+             isNonEmptyString(data.createdAt, 64);
+    }
+
+    function isValidFacility(data, facilityId) {
+      return hasOnlyAllowedFields(['id', 'name', 'facilityCode', 'createdAt', 'createdByUid']) &&
+             hasRequiredFields(['id', 'name', 'facilityCode', 'createdAt', 'createdByUid']) &&
+             isNonEmptyString(data.id, 128) &&
+             data.id == facilityId &&
+             isNonEmptyString(data.name, 200) &&
+             isNonEmptyString(data.facilityCode, 64) &&
+             isNonEmptyString(data.createdAt, 64) &&
+             isNonEmptyString(data.createdByUid, 128);
+    }
+
+    function isValidKioskSession(data, facilityId, anonUid) {
+      return hasOnlyAllowedFields(['uid', 'facilityId', 'facilityCode', 'activeChildId', 'passcodeAttempt', 'verifiedAt', 'updatedAt']) &&
+             hasRequiredFields(['uid', 'facilityId', 'facilityCode', 'activeChildId', 'passcodeAttempt', 'verifiedAt', 'updatedAt']) &&
+             isNonEmptyString(data.uid, 128) &&
+             data.uid == anonUid &&
+             isNonEmptyString(data.facilityId, 128) &&
+             data.facilityId == facilityId &&
+             isNonEmptyString(data.facilityCode, 64) &&
+             (data.activeChildId == null || isNonEmptyString(data.activeChildId, 128)) &&
+             isValidList(data.passcodeAttempt, 20) &&
+             (data.verifiedAt == null || isNonEmptyString(data.verifiedAt, 64)) &&
+             isNonEmptyString(data.updatedAt, 64);
+    }
+
+    function isValidAffiliation(data, affiliationId) {
+      return hasOnlyAllowedFields(['id', 'name', 'createdAt', 'updatedAt']) &&
+             hasRequiredFields(['id', 'name']) &&
+             isNonEmptyString(data.id, 128) &&
+             data.id == affiliationId &&
+             isNonEmptyString(data.name, 100) &&
+             isValidOptionalStringOrNull(data, 'createdAt', 64) &&
+             isValidOptionalStringOrNull(data, 'updatedAt', 64);
+    }
+
+    function isValidStaffMember(data, staffUid) {
+      return hasOnlyAllowedFields(['uid', 'id', 'facilityId', 'name', 'email', 'role', 'affiliationId', 'createdAt', 'updatedAt']) &&
+             hasRequiredFields(['name', 'role']) &&
+             (!('uid' in data) || (isNonEmptyString(data.uid, 128) && data.uid == staffUid)) &&
+             (!('id' in data) || (isNonEmptyString(data.id, 128) && data.id == staffUid)) &&
+             isValidOptionalStringOrNull(data, 'facilityId', 128) &&
+             isNonEmptyString(data.name, 100) &&
+             (!('email' in data) || data.email == null || isValidEmail(data.email)) &&
+             data.role in ['admin', 'staff'] &&
+             isValidOptionalStringOrNull(data, 'affiliationId', 128) &&
+             isValidOptionalStringOrNull(data, 'createdAt', 64) &&
+             isValidOptionalStringOrNull(data, 'updatedAt', 64);
+    }
+
+    function isValidChildProfile(data, childId) {
+      return hasOnlyAllowedFields([
+               'id', 'name', 'gradeLabel', 'preschoolAge', 'gradeBaseFiscalYear',
+               'affiliationId', 'passcode', 'customFeelings', 'secretEntryCount',
+               'createdAt', 'updatedAt', 'isSample'
+             ]) &&
+             hasRequiredFields(['id', 'name', 'gradeLabel', 'passcode', 'customFeelings', 'createdAt', 'updatedAt']) &&
+             isNonEmptyString(data.id, 128) &&
+             data.id == childId &&
+             isNonEmptyString(data.name, 100) &&
+             isBoundedString(data.gradeLabel, 50) &&
+             (!('preschoolAge' in data) || data.preschoolAge == null || (data.preschoolAge is int && data.preschoolAge >= 0 && data.preschoolAge <= 5)) &&
+             (!('gradeBaseFiscalYear' in data) || data.gradeBaseFiscalYear == null || (data.gradeBaseFiscalYear is int && data.gradeBaseFiscalYear >= 2000 && data.gradeBaseFiscalYear <= 2100)) &&
+             isValidOptionalStringOrNull(data, 'affiliationId', 128) &&
+             data.passcode is list && data.passcode.size() >= 1 && data.passcode.size() <= 10 &&
+             data.passcode[0] is string && data.passcode[0].size() > 0 && data.passcode[0].size() <= 32 &&
+             isValidList(data.customFeelings, 50) &&
+             (!('secretEntryCount' in data) || (data.secretEntryCount is int && data.secretEntryCount >= 0 && data.secretEntryCount <= 100000)) &&
+             isNonEmptyString(data.createdAt, 64) &&
+             isNonEmptyString(data.updatedAt, 64) &&
+             isValidOptionalBool(data, 'isSample');
+    }
+
+    function isValidReflection(data, reflectionId) {
+      return hasOnlyAllowedFields([
+               'id', 'childId', 'recordedAt', 'dateKey', 'depth',
+               'weathers', 'feelings', 'scenes', 'sceneNote',
+               'bodyFeelings', 'bodyNote', 'innerPrompt', 'innerAnswer',
+               'helpOrShowTags', 'helpOrShowNote', 'tomorrowWishTags', 'tomorrowWishNote',
+               'freeNote', 'createdAt', 'updatedAt', 'isSample'
+             ]) &&
+             hasRequiredFields([
+               'id', 'childId', 'recordedAt', 'dateKey', 'depth',
+               'weathers', 'feelings', 'scenes', 'sceneNote',
+               'bodyFeelings', 'bodyNote', 'innerPrompt', 'innerAnswer',
+               'helpOrShowTags', 'helpOrShowNote', 'tomorrowWishTags', 'tomorrowWishNote',
+               'freeNote', 'createdAt', 'updatedAt'
+             ]) &&
+             isNonEmptyString(data.id, 128) &&
+             data.id == reflectionId &&
+             isNonEmptyString(data.childId, 128) &&
+             isNonEmptyString(data.recordedAt, 64) &&
+             isNonEmptyString(data.dateKey, 32) &&
+             data.depth in ['light', 'normal', 'deep'] &&
+             isValidList(data.weathers, 20) &&
+             isValidList(data.feelings, 50) &&
+             isValidList(data.scenes, 20) &&
+             isBoundedString(data.sceneNote, 2000) &&
+             isValidList(data.bodyFeelings, 20) &&
+             isBoundedString(data.bodyNote, 2000) &&
+             isBoundedString(data.innerPrompt, 500) &&
+             isBoundedString(data.innerAnswer, 5000) &&
+             isValidList(data.helpOrShowTags, 20) &&
+             isBoundedString(data.helpOrShowNote, 2000) &&
+             isValidList(data.tomorrowWishTags, 20) &&
+             isBoundedString(data.tomorrowWishNote, 2000) &&
+             isBoundedString(data.freeNote, 5000) &&
+             isNonEmptyString(data.createdAt, 64) &&
+             isNonEmptyString(data.updatedAt, 64) &&
+             isValidOptionalBool(data, 'isSample');
+    }
+
+    function isValidSecretEntry(data, entryId) {
+      return hasOnlyAllowedFields([
+               'id', 'childId', 'recordedAt', 'dateKey', 'title',
+               'body', 'feelingTag', 'createdAt', 'updatedAt', 'isSample'
+             ]) &&
+             hasRequiredFields(['id', 'childId', 'recordedAt', 'dateKey', 'title', 'body', 'createdAt', 'updatedAt']) &&
+             isNonEmptyString(data.id, 128) &&
+             data.id == entryId &&
+             isNonEmptyString(data.childId, 128) &&
+             isNonEmptyString(data.recordedAt, 64) &&
+             isNonEmptyString(data.dateKey, 32) &&
+             isBoundedString(data.title, 200) &&
+             isNonEmptyString(data.body, 10000) &&
+             isValidOptionalStringOrNull(data, 'feelingTag', 100) &&
+             isNonEmptyString(data.createdAt, 64) &&
+             isNonEmptyString(data.updatedAt, 64) &&
+             isValidOptionalBool(data, 'isSample');
+    }
+
+    function isValidSecretAccessGrant(data, grantId) {
+      return hasOnlyAllowedFields(['staffUid', 'childId', 'reason', 'logId', 'grantedAt', 'createdAt', 'updatedAt']) &&
+             hasRequiredFields(['staffUid', 'childId', 'reason', 'logId']) &&
+             isNonEmptyString(data.staffUid, 128) &&
+             data.staffUid == request.auth.uid &&
+             isNonEmptyString(data.childId, 128) &&
+             grantId == request.auth.uid + '_' + data.childId &&
+             isNonEmptyString(data.reason, 1000) &&
+             isNonEmptyString(data.logId, 128) &&
+             isValidOptionalStringOrNull(data, 'grantedAt', 64) &&
+             isValidOptionalStringOrNull(data, 'createdAt', 64) &&
+             isValidOptionalStringOrNull(data, 'updatedAt', 64);
+    }
+
+    function isValidSecretAccessLog(data, logId) {
+      return hasOnlyAllowedFields(['id', 'childId', 'childName', 'staffUid', 'staffName', 'reason', 'accessedAt', 'isSample']) &&
+             hasRequiredFields(['id', 'childId', 'childName', 'staffUid', 'staffName', 'reason', 'accessedAt']) &&
+             isNonEmptyString(data.id, 128) &&
+             data.id == logId &&
+             isNonEmptyString(data.childId, 128) &&
+             isNonEmptyString(data.childName, 100) &&
+             isNonEmptyString(data.staffUid, 128) &&
+             data.staffUid == request.auth.uid &&
+             isNonEmptyString(data.staffName, 100) &&
+             isNonEmptyString(data.reason, 1000) &&
+             isNonEmptyString(data.accessedAt, 64) &&
+             isValidOptionalBool(data, 'isSample');
+    }
+
+    function isValidStaffNote(data, noteId) {
+      return hasOnlyAllowedFields([
+               'id', 'childId', 'dateKey', 'authorStaffId', 'authorName',
+               'observation', 'interaction', 'handover', 'freeNote',
+               'createdAt', 'updatedAt', 'comments', 'isSample'
+             ]) &&
+             hasRequiredFields([
+               'id', 'childId', 'dateKey', 'authorName',
+               'observation', 'interaction', 'handover', 'freeNote',
+               'createdAt', 'updatedAt'
+             ]) &&
+             isNonEmptyString(data.id, 128) &&
+             data.id == noteId &&
+             isNonEmptyString(data.childId, 128) &&
+             isNonEmptyString(data.dateKey, 32) &&
+             isValidOptionalStringOrNull(data, 'authorStaffId', 128) &&
+             isNonEmptyString(data.authorName, 100) &&
+             isBoundedString(data.observation, 10000) &&
+             isBoundedString(data.interaction, 10000) &&
+             isBoundedString(data.handover, 10000) &&
+             isBoundedString(data.freeNote, 10000) &&
+             isNonEmptyString(data.createdAt, 64) &&
+             isNonEmptyString(data.updatedAt, 64) &&
+             (!('comments' in data) || isValidList(data.comments, 200)) &&
+             isValidOptionalBool(data, 'isSample');
+    }
+
+    function isValidNotification(data, notifId) {
+      return hasOnlyAllowedFields([
+               'id', 'type', 'childId', 'childName', 'actorName',
+               'actorStaffId', 'noteId', 'reflectionId', 'commentId', 'replyId',
+               'preview', 'createdAt'
+             ]) &&
+             hasRequiredFields(['id', 'type', 'childId', 'childName', 'actorName', 'createdAt']) &&
+             isNonEmptyString(data.id, 128) &&
+             data.id == notifId &&
+             data.type in ['reflection_created', 'reflection_updated', 'staff_note_created', 'note_comment_added', 'note_reply_added'] &&
+             isNonEmptyString(data.childId, 128) &&
+             isNonEmptyString(data.childName, 100) &&
+             isNonEmptyString(data.actorName, 100) &&
+             isValidOptionalStringOrNull(data, 'actorStaffId', 128) &&
+             isValidOptionalStringOrNull(data, 'noteId', 128) &&
+             isValidOptionalStringOrNull(data, 'reflectionId', 128) &&
+             isValidOptionalStringOrNull(data, 'commentId', 128) &&
+             isValidOptionalStringOrNull(data, 'replyId', 128) &&
+             isValidOptionalStringOrNull(data, 'preview', 200) &&
+             isNonEmptyString(data.createdAt, 64);
+    }
+
+    function isValidStaffReadState(data, staffUid) {
+      return hasOnlyAllowedFields([
+               'staffUid', 'uid', 'staffReadState', 'childReadState',
+               'noteCommentReadState', 'notificationReadState', 'updatedAt'
+             ]) &&
+             (!('staffUid' in data) || (isNonEmptyString(data.staffUid, 128) && data.staffUid == staffUid)) &&
+             (!('uid' in data) || (isNonEmptyString(data.uid, 128) && data.uid == staffUid)) &&
+             (!('staffReadState' in data) || (data.staffReadState is map && data.staffReadState.size() <= 500)) &&
+             (!('childReadState' in data) || (data.childReadState is map && data.childReadState.size() <= 500)) &&
+             (!('noteCommentReadState' in data) || (data.noteCommentReadState is map && data.noteCommentReadState.size() <= 1000)) &&
+             (!('notificationReadState' in data) || (data.notificationReadState is map && data.notificationReadState.size() <= 1000)) &&
+             isValidOptionalStringOrNull(data, 'updatedAt', 64);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. facilityCodes/{code}
+    match /facilityCodes/{code} {
+      allow get: if isAuthenticated();
+      allow list: if false;
+      allow create: if isNonAnonAuth() &&
+                       code.size() > 0 && code.size() <= 64 &&
+                       isValidFacilityCode(request.resource.data) &&
+                       existsAfter(facilityPath(request.resource.data.facilityId)) &&
+                       getAfter(facilityPath(request.resource.data.facilityId)).data.createdByUid == request.auth.uid &&
+                       getAfter(facilityPath(request.resource.data.facilityId)).data.facilityCode == code;
+      allow update, delete: if false;
+    }
+
+    // 2. userProfiles/{uid}
+    match /userProfiles/{uid} {
+      allow get: if isNonAnonAuth() &&
+                    (isOwner(uid) || (resource != null && isFacilityAdmin(resource.data.facilityId)));
+      allow list: if false;
+      allow create: if isNonAnonAuth() &&
+                       isValidUserProfile(request.resource.data, uid) &&
+                       (
+                         (
+                           isOwner(uid) &&
+                           request.resource.data.role == 'admin' &&
+                           existsAfter(facilityPath(request.resource.data.facilityId)) &&
+                           getAfter(facilityPath(request.resource.data.facilityId)).data.createdByUid == request.auth.uid
+                         ) ||
+                         isFacilityAdmin(request.resource.data.facilityId)
+                       );
+      allow update: if resource != null &&
+                       isFacilityAdmin(resource.data.facilityId) &&
+                       isValidUserProfile(request.resource.data, uid) &&
+                       areImmutableFieldsUnchanged(['uid', 'facilityId', 'createdAt']);
+      allow delete: if resource != null &&
+                       isFacilityAdmin(resource.data.facilityId) &&
+                       request.auth.uid != uid;
+    }
+
+    // 3. facilities/{facilityId}
+    match /facilities/{facilityId} {
+      allow get: if isStaffOfFacility(facilityId);
+      allow list, delete: if false;
+      allow create: if isNonAnonAuth() &&
+                       isValidFacility(request.resource.data, facilityId) &&
+                       request.resource.data.createdByUid == request.auth.uid;
+      allow update: if isFacilityAdmin(facilityId) &&
+                       isValidFacility(request.resource.data, facilityId) &&
+                       areImmutableFieldsUnchanged(['id', 'facilityCode', 'createdByUid', 'createdAt']);
+
+      // 4. facilities/{facilityId}/kioskSessions/{anonUid}
+      match /kioskSessions/{anonUid} {
+        allow get: if isAnonAuth() && isOwner(anonUid);
+        allow list: if false;
+        allow create: if isAnonAuth() &&
+                         isOwner(anonUid) &&
+                         uidUnchanged() &&
+                         isValidKioskSession(request.resource.data, facilityId, anonUid) &&
+                         exists(/databases/$(database)/documents/facilityCodes/$(request.resource.data.facilityCode)) &&
+                         get(/databases/$(database)/documents/facilityCodes/$(request.resource.data.facilityCode)).data.facilityId == facilityId &&
+                         (
+                           request.resource.data.activeChildId == null ||
+                           (
+                             exists(childPath(facilityId, request.resource.data.activeChildId)) &&
+                             request.resource.data.passcodeAttempt == get(childPath(facilityId, request.resource.data.activeChildId)).data.passcode
+                           )
+                         );
+        allow update: if isAnonAuth() &&
+                         isOwner(anonUid) &&
+                         uidNotModified() &&
+                         areImmutableFieldsUnchanged(['uid', 'facilityId']) &&
+                         isValidKioskSession(request.resource.data, facilityId, anonUid) &&
+                         exists(/databases/$(database)/documents/facilityCodes/$(request.resource.data.facilityCode)) &&
+                         get(/databases/$(database)/documents/facilityCodes/$(request.resource.data.facilityCode)).data.facilityId == facilityId &&
+                         (
+                           request.resource.data.activeChildId == null ||
+                           (
+                             exists(childPath(facilityId, request.resource.data.activeChildId)) &&
+                             request.resource.data.passcodeAttempt == get(childPath(facilityId, request.resource.data.activeChildId)).data.passcode
+                           )
+                         );
+        allow delete: if isAnonAuth() && isOwner(anonUid);
+      }
+
+      // 5. facilities/{facilityId}/affiliations/{affiliationId}
+      match /affiliations/{affiliationId} {
+        allow read: if isStaffOfFacility(facilityId) || isKioskBoundToFacility(facilityId);
+        allow create: if isStaffOfFacility(facilityId) &&
+                         isValidAffiliation(request.resource.data, affiliationId);
+        allow update: if isStaffOfFacility(facilityId) &&
+                         isValidAffiliation(request.resource.data, affiliationId) &&
+                         areImmutableFieldsUnchanged(['id', 'createdAt']);
+        allow delete: if isStaffOfFacility(facilityId);
+      }
+
+      // 6. facilities/{facilityId}/staffMembers/{staffUid}
+      match /staffMembers/{staffUid} {
+        allow read: if isStaffOfFacility(facilityId);
+        allow create: if isValidStaffMember(request.resource.data, staffUid) &&
+                         (!('facilityId' in request.resource.data) || request.resource.data.facilityId == facilityId) &&
+                         (
+                           (
+                             isNonAnonAuth() &&
+                             isOwner(staffUid) &&
+                             request.resource.data.role == 'admin' &&
+                             existsAfter(facilityPath(facilityId)) &&
+                             getAfter(facilityPath(facilityId)).data.createdByUid == request.auth.uid
+                           ) ||
+                           isFacilityAdmin(facilityId)
+                         );
+        allow update: if isFacilityAdmin(facilityId) &&
+                         isValidStaffMember(request.resource.data, staffUid) &&
+                         areImmutableFieldsUnchanged(['uid', 'id', 'facilityId', 'createdAt']);
+        allow delete: if isFacilityAdmin(facilityId) && request.auth.uid != staffUid;
+      }
+
+      // 7. facilities/{facilityId}/children/{childId}
+      match /children/{childId} {
+        allow read: if isStaffOfFacility(facilityId) || isKioskBoundToFacility(facilityId);
+        allow create: if isStaffOfFacility(facilityId) &&
+                         isValidChildProfile(request.resource.data, childId);
+        allow update: if (
+                           isStaffOfFacility(facilityId) &&
+                           isValidChildProfile(request.resource.data, childId) &&
+                           areImmutableFieldsUnchanged(['id', 'createdAt'])
+                         ) ||
+                         (
+                           isKioskActiveChild(facilityId, childId) &&
+                           isValidChildProfile(request.resource.data, childId) &&
+                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['customFeelings', 'secretEntryCount', 'updatedAt'])
+                         );
+        allow delete: if isStaffOfFacility(facilityId);
+      }
+
+      // 8. facilities/{facilityId}/reflections/{reflectionId}
+      match /reflections/{reflectionId} {
+        allow read: if isStaffOfFacility(facilityId) ||
+                       (resource != null && isKioskActiveChild(facilityId, resource.data.childId));
+        allow create: if isValidReflection(request.resource.data, reflectionId) &&
+                         (
+                           (
+                             isStaffOfFacility(facilityId) &&
+                             existsAfter(childPath(facilityId, request.resource.data.childId))
+                           ) ||
+                           isKioskActiveChild(facilityId, request.resource.data.childId)
+                         );
+        allow update: if isValidReflection(request.resource.data, reflectionId) &&
+                         areImmutableFieldsUnchanged(['id', 'childId', 'createdAt']) &&
+                         (
+                           isStaffOfFacility(facilityId) ||
+                           isKioskActiveChild(facilityId, resource.data.childId)
+                         );
+        allow delete: if isStaffOfFacility(facilityId) ||
+                         (resource != null && isKioskActiveChild(facilityId, resource.data.childId));
+      }
+
+      // 9. facilities/{facilityId}/secretEntries/{entryId}
+      match /secretEntries/{entryId} {
+        allow read: if (
+                         resource != null &&
+                         isStaffEligibleForSecret(facilityId, resource.data.childId) &&
+                         exists(/databases/$(database)/documents/facilities/$(facilityId)/secretAccessGrants/$(request.auth.uid + '_' + resource.data.childId))
+                       ) ||
+                       (resource != null && isKioskActiveChild(facilityId, resource.data.childId));
+        allow create: if isValidSecretEntry(request.resource.data, entryId) &&
+                         (
+                           isKioskActiveChild(facilityId, request.resource.data.childId) ||
+                           (
+                             isFacilityAdmin(facilityId) &&
+                             existsAfter(childPath(facilityId, request.resource.data.childId))
+                           )
+                         );
+        allow update: if isValidSecretEntry(request.resource.data, entryId) &&
+                         areImmutableFieldsUnchanged(['id', 'childId', 'createdAt']) &&
+                         isKioskActiveChild(facilityId, resource.data.childId);
+        allow delete: if isFacilityAdmin(facilityId) ||
+                         (resource != null && isKioskActiveChild(facilityId, resource.data.childId));
+      }
+
+      // 10. facilities/{facilityId}/secretAccessGrants/{grantId}
+      match /secretAccessGrants/{grantId} {
+        allow get: if isStaffOfFacility(facilityId) &&
+                      (
+                        (resource != null && resource.data.staffUid == request.auth.uid) ||
+                        (resource == null && grantId.matches('^' + request.auth.uid + '_.*'))
+                      );
+        allow list: if false;
+        allow create: if isStaffOfFacility(facilityId) &&
+                         isValidSecretAccessGrant(request.resource.data, grantId) &&
+                         exists(childPath(facilityId, request.resource.data.childId)) &&
+                         isStaffEligibleForSecret(facilityId, request.resource.data.childId) &&
+                         existsAfter(/databases/$(database)/documents/facilities/$(facilityId)/secretAccessLogs/$(request.resource.data.logId)) &&
+                         getAfter(/databases/$(database)/documents/facilities/$(facilityId)/secretAccessLogs/$(request.resource.data.logId)).data.staffUid == request.auth.uid &&
+                         getAfter(/databases/$(database)/documents/facilities/$(facilityId)/secretAccessLogs/$(request.resource.data.logId)).data.childId == request.resource.data.childId &&
+                         getAfter(/databases/$(database)/documents/facilities/$(facilityId)/secretAccessLogs/$(request.resource.data.logId)).data.reason.trim().size() > 0;
+        allow update: if isStaffOfFacility(facilityId) &&
+                         resource != null &&
+                         resource.data.staffUid == request.auth.uid &&
+                         areImmutableFieldsUnchanged(['staffUid', 'childId', 'createdAt']) &&
+                         isValidSecretAccessGrant(request.resource.data, grantId) &&
+                         exists(childPath(facilityId, request.resource.data.childId)) &&
+                         isStaffEligibleForSecret(facilityId, request.resource.data.childId) &&
+                         existsAfter(/databases/$(database)/documents/facilities/$(facilityId)/secretAccessLogs/$(request.resource.data.logId)) &&
+                         getAfter(/databases/$(database)/documents/facilities/$(facilityId)/secretAccessLogs/$(request.resource.data.logId)).data.staffUid == request.auth.uid &&
+                         getAfter(/databases/$(database)/documents/facilities/$(facilityId)/secretAccessLogs/$(request.resource.data.logId)).data.childId == request.resource.data.childId &&
+                         getAfter(/databases/$(database)/documents/facilities/$(facilityId)/secretAccessLogs/$(request.resource.data.logId)).data.reason.trim().size() > 0;
+        allow delete: if isStaffOfFacility(facilityId) &&
+                         resource != null &&
+                         resource.data.staffUid == request.auth.uid;
+      }
+
+      // 11. facilities/{facilityId}/secretAccessLogs/{logId}
+      match /secretAccessLogs/{logId} {
+        allow read: if isStaffOfFacility(facilityId);
+        allow create: if isStaffOfFacility(facilityId) &&
+                         isValidSecretAccessLog(request.resource.data, logId) &&
+                         existsAfter(childPath(facilityId, request.resource.data.childId));
+        allow update, delete: if false;
+      }
+
+      // 12. facilities/{facilityId}/staffNotes/{noteId}
+      match /staffNotes/{noteId} {
+        allow read: if isStaffOfFacility(facilityId);
+        allow create: if isStaffOfFacility(facilityId) &&
+                         isValidStaffNote(request.resource.data, noteId) &&
+                         (
+                           isFacilityAdmin(facilityId) ||
+                           !('authorStaffId' in request.resource.data) ||
+                           request.resource.data.authorStaffId == null ||
+                           request.resource.data.authorStaffId == request.auth.uid
+                         ) &&
+                         existsAfter(childPath(facilityId, request.resource.data.childId));
+        allow update: if isStaffOfFacility(facilityId) &&
+                         isValidStaffNote(request.resource.data, noteId) &&
+                         areImmutableFieldsUnchanged(['id', 'childId', 'createdAt', 'authorStaffId']);
+        allow delete: if isStaffOfFacility(facilityId);
+      }
+
+      // 13. facilities/{facilityId}/notifications/{notifId}
+      match /notifications/{notifId} {
+        allow read: if isStaffOfFacility(facilityId);
+        allow create: if isValidNotification(request.resource.data, notifId) &&
+                         (
+                           (
+                             isStaffOfFacility(facilityId) &&
+                             (
+                               isFacilityAdmin(facilityId) ||
+                               !('actorStaffId' in request.resource.data) ||
+                               request.resource.data.actorStaffId == null ||
+                               request.resource.data.actorStaffId == request.auth.uid
+                             ) &&
+                             existsAfter(childPath(facilityId, request.resource.data.childId))
+                           ) ||
+                           (
+                             isKioskActiveChild(facilityId, request.resource.data.childId) &&
+                             request.resource.data.type in ['reflection_created', 'reflection_updated'] &&
+                             (!('actorStaffId' in request.resource.data) || request.resource.data.actorStaffId == null)
+                           )
+                         );
+        allow update: if false;
+        allow delete: if isStaffOfFacility(facilityId);
+      }
+
+      // 14. facilities/{facilityId}/staffReadStates/{staffUid}
+      match /staffReadStates/{staffUid} {
+        allow read: if isStaffOfFacility(facilityId) && isOwner(staffUid);
+        allow create: if isStaffOfFacility(facilityId) &&
+                         isOwner(staffUid) &&
+                         isValidStaffReadState(request.resource.data, staffUid);
+        allow update: if isStaffOfFacility(facilityId) &&
+                         isOwner(staffUid) &&
+                         isValidStaffReadState(request.resource.data, staffUid) &&
+                         areImmutableFieldsUnchanged(['staffUid', 'uid']);
+        allow delete: if isStaffOfFacility(facilityId) &&
+                         (isOwner(staffUid) || isFacilityAdmin(facilityId));
+      }
+    }
+
+    // 15. Explicit default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

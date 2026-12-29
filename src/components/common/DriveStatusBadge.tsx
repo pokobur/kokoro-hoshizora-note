@@ -7,20 +7,20 @@ interface DriveStatusBadgeProps {
 export function DriveStatusBadge({ onClick }: DriveStatusBadgeProps) {
   const { isConnected, isConnecting, isSyncing, hasPendingSync } = useDriveSync();
 
-  let label = '端末に保存（Drive未連携）';
+  let label = 'クラウド保存中（Drive未連携）';
   let dotClass = 'status-dot';
 
   if (isConnecting || isSyncing) {
     label = 'Drive同期中…';
     dotClass = 'status-dot is-online';
   } else if (isConnected && hasPendingSync) {
-    label = 'Drive連携中（同期待ち）';
+    label = 'Googleドライブ連携中（未同期あり）';
     dotClass = 'status-dot is-pending';
   } else if (isConnected) {
     label = 'Googleドライブ連携中';
     dotClass = 'status-dot is-online';
   } else if (hasPendingSync) {
-    label = '端末保存中（未同期あり）';
+    label = 'クラウド保存中（Drive未同期）';
     dotClass = 'status-dot is-pending';
   }
 

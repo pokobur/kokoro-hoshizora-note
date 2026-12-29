@@ -1,28 +1,48 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useAppData } from '../../context/AppDataContext';
+import { formatFirebaseAuthError } from '../../services/firebase';
 import { ChildProfile, SecretAccessLog, SecretPocketEntry } from '../../types/models';
 import { formatDateJa, formatDateTimeJa, formatTimeJa } from '../../utils/dateUtils';
 
 interface SecretAccessPanelProps {
   child: ChildProfile;
-  secretEntries: SecretPocketEntry[];
   accessLogs: SecretAccessLog[];
   activeStaffName: string;
 }
 
 export function SecretAccessPanel({
   child,
-  secretEntries,
   accessLogs,
   activeStaffName,
 }: SecretAccessPanelProps) {
-  const { recordSecretAccessLog } = useAppData();
+  const { currentStaff, unlockChildSecretEntries, lockChildSecretEntries } =
+    useAppData();
   const [reason, setReason] = useState('');
   const [isUnlocked, setIsUnlocked] = useState(false);
+  const [isUnlocking, setIsUnlocking] = useState(false);
+  const [unlockError, setUnlockError] = useState<string | null>(null);
+  const [unlockedEntries, setUnlockedEntries] = useState<SecretPocketEntry[]>([]);
+
+  const isEligibleStaff =
+    currentStaff?.role === 'admin' ||
+    !child.affiliationId ||
+    currentStaff?.affiliationId === child.affiliationId;
+
+  useEffect(() => {
+    setIsUnlocked(false);
+    setUnlockedEntries([]);
+    setUnlockError(null);
+    return () => {
+      void lockChildSecretEntries(child.id);
+    };
+  }, [child.id, lockChildSecretEntries]);
 
   const sortedEntries = useMemo(
-    () => [...secretEntries].sort((a, b) => b.recordedAt.localeCompare(a.recordedAt)),
-    [secretEntries]
+    () =>
+      [...unlockedEntries].sort((a, b) =>
+        b.recordedAt.localeCompare(a.recordedAt)
+      ),
+    [unlockedEntries]
   );
 
   const childLogs = useMemo(
@@ -33,12 +53,36 @@ export function SecretAccessPanel({
     [accessLogs, child.id]
   );
 
-  const handleOpenWithReason = (e: React.FormEvent) => {
+  const entryCount = isUnlocked
+    ? sortedEntries.length
+    : (child.secretEntryCount ?? 0);
+
+  const handleOpenWithReason = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!reason.trim()) return;
-    recordSecretAccessLog(child.id, child.name, activeStaffName, reason);
-    setReason('');
-    setIsUnlocked(true);
+    if (!reason.trim() || !isEligibleStaff) return;
+    setIsUnlocking(true);
+    setUnlockError(null);
+    try {
+      const entries = await unlockChildSecretEntries(
+        child.id,
+        child.name,
+        activeStaffName,
+        reason
+      );
+      setUnlockedEntries(entries);
+      setReason('');
+      setIsUnlocked(true);
+    } catch (err) {
+      setUnlockError(formatFirebaseAuthError(err));
+    } finally {
+      setIsUnlocking(false);
+    }
+  };
+
+  const handleCloseUnlocked = () => {
+    setIsUnlocked(false);
+    setUnlockedEntries([]);
+    void lockChildSecretEntries(child.id);
   };
 
   return (
@@ -49,13 +93,17 @@ export function SecretAccessPanel({
           秘密ポケットは本人が「絵の合言葉で開けるポケット」として使っています。安全確認や支援上どうしても必要な場合に限り、担当支援者が参照理由を記録したうえで内容を確認できます。
         </p>
         <p className="text-muted" style={{ marginTop: 0, fontSize: '0.84rem' }}>
-          現在の件数：<strong className="num-tabular">{sortedEntries.length} 件</strong>
+          現在の件数：<strong className="num-tabular">{entryCount} 件</strong>
           （参照するたびに「誰が・いつ・どの子を・なぜ」がログに残り、通常のJSON/CSV出力には含まれません）
         </p>
 
-        {!isUnlocked ? (
+        {!isEligibleStaff ? (
+          <div className="notice-box" style={{ marginTop: '14px' }}>
+            秘密ポケットの内容は、対象のこどもの所属を担当する支援者または管理者のみ参照できます。
+          </div>
+        ) : !isUnlocked ? (
           <form
-            onSubmit={handleOpenWithReason}
+            onSubmit={(e) => void handleOpenWithReason(e)}
             style={{
               marginTop: '14px',
               padding: '18px',
@@ -78,13 +126,27 @@ export function SecretAccessPanel({
               onChange={(e) => setReason(e.target.value)}
               required
             />
+            {unlockError && (
+              <div
+                className="notice-box"
+                style={{
+                  marginTop: '10px',
+                  borderColor: '#d9c5be',
+                  backgroundColor: '#faf3f0',
+                  color: '#7f4c3f',
+                  fontSize: '0.86rem',
+                }}
+              >
+                {unlockError}
+              </div>
+            )}
             <div style={{ marginTop: '12px', display: 'flex', justifyContent: 'flex-end' }}>
               <button
                 type="submit"
                 className="btn btn-primary"
-                disabled={!reason.trim()}
+                disabled={isUnlocking || !reason.trim()}
               >
-                理由を記録して参照する
+                {isUnlocking ? '参照ログを記録中…' : '理由を記録して参照する'}
               </button>
             </div>
           </form>
@@ -105,7 +167,7 @@ export function SecretAccessPanel({
               <button
                 type="button"
                 className="btn btn-sm btn-outline"
-                onClick={() => setIsUnlocked(false)}
+                onClick={handleCloseUnlocked}
               >
                 参照を終了してとじる
               </button>

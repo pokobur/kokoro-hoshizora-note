@@ -46,7 +46,14 @@ function isStaffPath(pathname: string): boolean {
 }
 
 function AppContent() {
-  const { data, deleteReflection } = useAppData();
+  const {
+    data,
+    currentStaff,
+    kioskActiveChildId,
+    deleteReflection,
+    logoutStaff,
+    exitKioskChild,
+  } = useAppData();
 
   const [isStaffUrl, setIsStaffUrl] = useState<boolean>(() =>
     isStaffPath(window.location.pathname)
@@ -57,7 +64,6 @@ function AppContent() {
   const [editingEntry, setEditingEntry] = useState<ReflectionEntry | null>(null);
 
   // Staff area state (/staff)
-  const [authenticatedStaffId, setAuthenticatedStaffId] = useState<string | null>(null);
   const [staffRoute, setStaffRoute] = useState<StaffViewRoute>({ view: 'dashboard' });
 
   // Sync URL popstate (back/forward)
@@ -67,40 +73,34 @@ function AppContent() {
       setIsStaffUrl(nextIsStaff);
       setChildRoute({ area: 'top' });
       setEditingEntry(null);
-      setAuthenticatedStaffId(null);
       setStaffRoute({ view: 'dashboard' });
     };
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
 
-  // Keep authenticated staff member valid if roster changes
-  const authenticatedStaff = authenticatedStaffId
-    ? data.staffMembers.find((m) => m.id === authenticatedStaffId) ?? null
-    : null;
-
+  // Reset staff route when authenticated staff changes
   useEffect(() => {
-    if (authenticatedStaffId && !authenticatedStaff) {
-      setAuthenticatedStaffId(null);
+    setStaffRoute({ view: 'dashboard' });
+  }, [currentStaff?.id]);
+
+  // Reset child route if kiosk session closes
+  useEffect(() => {
+    if (!kioskActiveChildId && childRoute.area === 'child') {
+      setChildRoute({ area: 'top' });
+      setEditingEntry(null);
     }
-  }, [authenticatedStaff, authenticatedStaffId]);
+  }, [childRoute.area, kioskActiveChildId]);
 
   // Always open the top of the page when switching screens or tabs
   useEffect(() => {
     window.scrollTo(0, 0);
-  }, [isStaffUrl, childRoute, authenticatedStaffId, staffRoute]);
+  }, [isStaffUrl, childRoute, currentStaff?.id, staffRoute]);
 
   // Dedicated Staff URL (/staff)
   if (isStaffUrl) {
-    if (!authenticatedStaff) {
-      return (
-        <StaffLoginScreen
-          onAuthenticated={(member) => {
-            setAuthenticatedStaffId(member.id);
-            setStaffRoute({ view: 'dashboard' });
-          }}
-        />
-      );
+    if (!currentStaff) {
+      return <StaffLoginScreen />;
     }
 
     const selectedChild =
@@ -114,24 +114,24 @@ function AppContent() {
     const unreadNotificationCount = getUnreadNotificationCount(
       data.notifications,
       data.notificationReadState,
-      authenticatedStaff.id
+      currentStaff.id
     );
 
     return (
       <StaffShell
-        activeStaffName={authenticatedStaff.name}
+        activeStaffName={currentStaff.name}
         activeView={effectiveView}
         unreadNotificationCount={unreadNotificationCount}
         onNavigate={(view) => setStaffRoute({ view })}
         onLogout={() => {
-          setAuthenticatedStaffId(null);
           setStaffRoute({ view: 'dashboard' });
+          void logoutStaff();
         }}
       >
         {effectiveView === 'dashboard' && (
           <StaffDashboardScreen
-            activeStaffId={authenticatedStaff.id}
-            activeStaffName={authenticatedStaff.name}
+            activeStaffId={currentStaff.id}
+            activeStaffName={currentStaff.name}
             onOpenNotificationTarget={(target) =>
               setStaffRoute({
                 view: 'detail',
@@ -149,15 +149,15 @@ function AppContent() {
 
         {effectiveView === 'list' && (
           <StaffChildListScreen
-            activeStaffId={authenticatedStaff.id}
+            activeStaffId={currentStaff.id}
             onSelectChild={(childId) => setStaffRoute({ view: 'detail', childId })}
           />
         )}
 
         {effectiveView === 'growth' && (
           <StaffGrowthScreen
-            activeStaffId={authenticatedStaff.id}
-            activeStaffName={authenticatedStaff.name}
+            activeStaffId={currentStaff.id}
+            activeStaffName={currentStaff.name}
             onBackToList={() => setStaffRoute({ view: 'list' })}
             onOpenChildDetail={(childId) => setStaffRoute({ view: 'detail', childId })}
           />
@@ -172,8 +172,8 @@ function AppContent() {
         {effectiveView === 'detail' && selectedChild && (
           <StaffChildDetailScreen
             child={selectedChild}
-            activeStaffId={authenticatedStaff.id}
-            activeStaffName={authenticatedStaff.name}
+            activeStaffId={currentStaff.id}
+            activeStaffName={currentStaff.name}
             onBackToList={() => setStaffRoute({ view: 'list' })}
             initialTab={staffRoute.view === 'detail' ? staffRoute.initialTab : undefined}
             focusNoteId={staffRoute.view === 'detail' ? staffRoute.focusNoteId : undefined}
@@ -199,7 +199,7 @@ function AppContent() {
 
   if (childRoute.area === 'child') {
     const child = data.children.find((c) => c.id === childRoute.childId);
-    if (!child) {
+    if (!child || kioskActiveChildId !== child.id) {
       return <TopScreen onEnterChild={handleEnterChild} />;
     }
 
@@ -217,6 +217,7 @@ function AppContent() {
         onExit={() => {
           setEditingEntry(null);
           setChildRoute({ area: 'top' });
+          void exitKioskChild();
         }}
       >
         {childRoute.tab === 'home' && (

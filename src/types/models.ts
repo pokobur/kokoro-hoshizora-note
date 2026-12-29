@@ -11,6 +11,26 @@ export type PasscodeSymbolId =
   | 'book'
   | 'key';
 
+export type StaffRole = 'admin' | 'staff';
+
+export interface FacilityInfo {
+  id: string;
+  name: string;
+  facilityCode: string;
+  createdAt: string;
+  createdByUid: string;
+}
+
+export interface StaffUserProfile {
+  uid: string;
+  facilityId: string;
+  name: string;
+  email: string;
+  role: StaffRole;
+  affiliationId?: string;
+  createdAt: string;
+}
+
 export interface Affiliation {
   id: string;
   name: string;
@@ -30,6 +50,7 @@ export interface ChildProfile {
   affiliationId?: string;
   passcode: PasscodeSymbolId[];
   customFeelings: string[];
+  secretEntryCount?: number;
   createdAt: string;
   updatedAt: string;
   isSample?: boolean;
@@ -136,6 +157,7 @@ export interface SecretAccessLog {
   id: string;
   childId: string;
   childName: string;
+  staffUid?: string;
   staffName: string;
   reason: string;
   accessedAt: string;
@@ -144,9 +166,13 @@ export interface SecretAccessLog {
 
 export interface StaffMember {
   id: string;
+  uid?: string;
   name: string;
-  password: string;
+  email?: string;
+  role?: StaffRole;
+  password?: string;
   affiliationId?: string;
+  createdAt?: string;
 }
 
 export interface AppDataState {
