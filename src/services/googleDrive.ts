@@ -16,6 +16,11 @@ import {
   StaffChildReadMarker,
   StaffMember,
   StaffNote,
+  StaffNoteComment,
+  StaffNoteCommentReadMarker,
+  StaffNoteReply,
+  StaffNotification,
+  StaffNotificationType,
 } from '../types/models';
 import { pad2 } from '../utils/dateUtils';
 
@@ -630,6 +635,63 @@ function validateSecretEntry(raw: unknown): SecretPocketEntry | null {
   };
 }
 
+const VALID_NOTIFICATION_TYPES = new Set<StaffNotificationType>([
+  'reflection_created',
+  'reflection_updated',
+  'staff_note_created',
+  'note_comment_added',
+  'note_reply_added',
+]);
+
+function validateStaffNoteReply(raw: unknown): StaffNoteReply | null {
+  if (!isRecord(raw)) return null;
+  if (
+    !isNonEmptyString(raw.id) ||
+    typeof raw.authorStaffId !== 'string' ||
+    typeof raw.authorName !== 'string' ||
+    typeof raw.body !== 'string' ||
+    typeof raw.createdAt !== 'string'
+  ) {
+    return null;
+  }
+  return {
+    id: raw.id,
+    authorStaffId: raw.authorStaffId,
+    authorName: raw.authorName,
+    body: raw.body,
+    createdAt: raw.createdAt,
+  };
+}
+
+function validateStaffNoteComment(raw: unknown): StaffNoteComment | null {
+  if (!isRecord(raw)) return null;
+  if (
+    !isNonEmptyString(raw.id) ||
+    typeof raw.authorStaffId !== 'string' ||
+    typeof raw.authorName !== 'string' ||
+    typeof raw.body !== 'string' ||
+    typeof raw.createdAt !== 'string'
+  ) {
+    return null;
+  }
+  const replies: StaffNoteReply[] = [];
+  if (Array.isArray(raw.replies)) {
+    for (const item of raw.replies) {
+      const r = validateStaffNoteReply(item);
+      if (!r) return null;
+      replies.push(r);
+    }
+  }
+  return {
+    id: raw.id,
+    authorStaffId: raw.authorStaffId,
+    authorName: raw.authorName,
+    body: raw.body,
+    createdAt: raw.createdAt,
+    replies,
+  };
+}
+
 function validateStaffNote(raw: unknown): StaffNote | null {
   if (!isRecord(raw)) return null;
   if (
@@ -647,10 +709,24 @@ function validateStaffNote(raw: unknown): StaffNote | null {
     return null;
   }
 
+  let comments: StaffNoteComment[] | undefined;
+  if (Array.isArray(raw.comments)) {
+    const parsedComments: StaffNoteComment[] = [];
+    for (const item of raw.comments) {
+      const c = validateStaffNoteComment(item);
+      if (!c) return null;
+      parsedComments.push(c);
+    }
+    comments = parsedComments;
+  }
+
   return {
     id: raw.id,
     childId: raw.childId,
     dateKey: raw.dateKey,
+    ...(typeof raw.authorStaffId === 'string' && raw.authorStaffId.length > 0
+      ? { authorStaffId: raw.authorStaffId }
+      : {}),
     authorName: raw.authorName,
     observation: raw.observation,
     interaction: raw.interaction,
@@ -658,6 +734,7 @@ function validateStaffNote(raw: unknown): StaffNote | null {
     freeNote: raw.freeNote,
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,
+    ...(comments !== undefined ? { comments } : {}),
     ...(typeof raw.isSample === 'boolean' ? { isSample: raw.isSample } : {}),
   };
 }
@@ -737,6 +814,92 @@ function validateStaffReadState(
   return result;
 }
 
+function validateNoteCommentReadState(
+  raw: unknown
+): Record<string, Record<string, StaffNoteCommentReadMarker>> {
+  if (!isRecord(raw)) return {};
+  const result: Record<string, Record<string, StaffNoteCommentReadMarker>> = {};
+  for (const [staffId, noteMap] of Object.entries(raw)) {
+    if (!isRecord(noteMap)) continue;
+    const validNotes: Record<string, StaffNoteCommentReadMarker> = {};
+    for (const [noteId, marker] of Object.entries(noteMap)) {
+      if (!isRecord(marker)) continue;
+      const entry: StaffNoteCommentReadMarker = {};
+      if (typeof marker.lastSeenCommentAt === 'string') {
+        entry.lastSeenCommentAt = marker.lastSeenCommentAt;
+      }
+      if (typeof marker.lastSeenReplyAt === 'string') {
+        entry.lastSeenReplyAt = marker.lastSeenReplyAt;
+      }
+      validNotes[noteId] = entry;
+    }
+    result[staffId] = validNotes;
+  }
+  return result;
+}
+
+function validateNotifications(raw: unknown): StaffNotification[] {
+  if (!Array.isArray(raw)) return [];
+  const items: StaffNotification[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    if (
+      !isNonEmptyString(item.id) ||
+      typeof item.type !== 'string' ||
+      !VALID_NOTIFICATION_TYPES.has(item.type as StaffNotificationType) ||
+      !isNonEmptyString(item.childId) ||
+      typeof item.childName !== 'string' ||
+      typeof item.actorName !== 'string' ||
+      typeof item.createdAt !== 'string'
+    ) {
+      continue;
+    }
+    items.push({
+      id: item.id,
+      type: item.type as StaffNotificationType,
+      childId: item.childId,
+      childName: item.childName,
+      actorName: item.actorName,
+      ...(typeof item.actorStaffId === 'string' && item.actorStaffId.length > 0
+        ? { actorStaffId: item.actorStaffId }
+        : {}),
+      ...(typeof item.noteId === 'string' && item.noteId.length > 0
+        ? { noteId: item.noteId }
+        : {}),
+      ...(typeof item.reflectionId === 'string' && item.reflectionId.length > 0
+        ? { reflectionId: item.reflectionId }
+        : {}),
+      ...(typeof item.commentId === 'string' && item.commentId.length > 0
+        ? { commentId: item.commentId }
+        : {}),
+      ...(typeof item.replyId === 'string' && item.replyId.length > 0
+        ? { replyId: item.replyId }
+        : {}),
+      ...(typeof item.preview === 'string' ? { preview: item.preview } : {}),
+      createdAt: item.createdAt,
+    });
+  }
+  return items;
+}
+
+function validateNotificationReadState(
+  raw: unknown
+): Record<string, Record<string, string>> {
+  if (!isRecord(raw)) return {};
+  const result: Record<string, Record<string, string>> = {};
+  for (const [staffId, notifMap] of Object.entries(raw)) {
+    if (!isRecord(notifMap)) continue;
+    const validMap: Record<string, string> = {};
+    for (const [notifId, readAt] of Object.entries(notifMap)) {
+      if (typeof readAt === 'string') {
+        validMap[notifId] = readAt;
+      }
+    }
+    result[staffId] = validMap;
+  }
+  return result;
+}
+
 export function validateAppDataState(
   raw: unknown
 ): { ok: true; data: AppDataState } | { ok: false; error: string } {
@@ -788,7 +951,7 @@ export function validateAppDataState(
   const staffNotes: StaffNote[] = [];
   for (const item of raw.staffNotes) {
     const v = validateStaffNote(item);
-    if (!v) return { ok: false, error: '支援者記録データの形式が不正です。' };
+    if (!v) return { ok: false, error: '育成記録データの形式が不正です。' };
     staffNotes.push(v);
   }
 
@@ -807,6 +970,9 @@ export function validateAppDataState(
   }
 
   const staffReadState = validateStaffReadState(raw.staffReadState);
+  const noteCommentReadState = validateNoteCommentReadState(raw.noteCommentReadState);
+  const notifications = validateNotifications(raw.notifications);
+  const notificationReadState = validateNotificationReadState(raw.notificationReadState);
 
   return {
     ok: true,
@@ -820,6 +986,9 @@ export function validateAppDataState(
       secretAccessLogs,
       staffMembers,
       staffReadState,
+      noteCommentReadState,
+      notifications,
+      notificationReadState,
     },
   };
 }

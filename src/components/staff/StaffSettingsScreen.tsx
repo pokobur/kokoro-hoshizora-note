@@ -216,7 +216,7 @@ export function StaffSettingsScreen() {
     }
     return {
       title: '全データの削除',
-      message: '本当にすべてのこどもと記録（夜空・秘密ポケット・支援者記録・所属）を削除しますか？',
+      message: '本当にすべてのこどもと記録（夜空・秘密ポケット・育成記録・所属）を削除しますか？',
       confirmLabel: '削除する',
     };
   }, [pendingConfirm]);
@@ -492,7 +492,7 @@ export function StaffSettingsScreen() {
               onClick={() => exportStaffNotesCsv(data, targetChildId)}
               disabled={exportDisabledNoTarget || data.staffNotes.length === 0}
             >
-              支援者記録をCSV出力
+              育成記録をCSV出力
             </button>
           </div>
         </section>
@@ -956,7 +956,7 @@ export function StaffSettingsScreen() {
         <section className="card-panel">
           <h2 className="heading-section">データの削除</h2>
           <p className="text-muted" style={{ marginTop: 0 }}>
-            登録されているすべてのこども・記録・支援者記録・所属データを削除して初期化します。
+            登録されているすべてのこども・記録・育成記録・所属データを削除して初期化します。
           </p>
 
           <button

@@ -18,6 +18,10 @@ import {
 } from '../../utils/exportData';
 import { getCurrentGradeLabel, getCurrentGradeState } from '../../utils/gradeUtils';
 import {
+  hasUnreadCommentsForChild,
+  hasUnreadRepliesForChild,
+} from '../../utils/notificationState';
+import {
   getAffiliationName,
   getLatestReflectionTimestamp,
   getLatestStaffNoteTimestamp,
@@ -39,6 +43,10 @@ interface StaffChildDetailScreenProps {
   activeStaffId: string;
   activeStaffName: string;
   onBackToList: () => void;
+  initialTab?: StaffChildTab;
+  focusNoteId?: string;
+  focusReflectionId?: string;
+  autoOpenComments?: boolean;
 }
 
 export function StaffChildDetailScreen({
@@ -46,6 +54,10 @@ export function StaffChildDetailScreen({
   activeStaffId,
   activeStaffName,
   onBackToList,
+  initialTab,
+  focusNoteId,
+  focusReflectionId,
+  autoOpenComments,
 }: StaffChildDetailScreenProps) {
   const {
     data,
@@ -56,7 +68,7 @@ export function StaffChildDetailScreen({
     markChildStaffNotesRead,
   } = useAppData();
 
-  const [activeTab, setActiveTab] = useState<StaffChildTab>('sky');
+  const [activeTab, setActiveTab] = useState<StaffChildTab>(initialTab ?? 'sky');
   const [selectedEntry, setSelectedEntry] = useState<ReflectionEntry | null>(null);
   const [weatherFilter, setWeatherFilter] = useState<string>('all');
   const [showPasscodeManager, setShowPasscodeManager] = useState(false);
@@ -72,6 +84,12 @@ export function StaffChildDetailScreen({
   useEffect(() => {
     window.scrollTo(0, 0);
   }, [activeTab, child.id]);
+
+  useEffect(() => {
+    if (initialTab) {
+      setActiveTab(initialTab);
+    }
+  }, [child.id, initialTab]);
 
   // Reset edit state when switching child
   useEffect(() => {
@@ -123,6 +141,26 @@ export function StaffChildDetailScreen({
     activeStaffId,
     child.id
   );
+  const unreadComments = hasUnreadCommentsForChild(
+    childNotes,
+    data.noteCommentReadState,
+    activeStaffId
+  );
+  const unreadReplies = hasUnreadRepliesForChild(
+    childNotes,
+    data.noteCommentReadState,
+    activeStaffId
+  );
+
+  // Open targeted reflection modal when deep-linked from a notification
+  useEffect(() => {
+    if (!focusReflectionId) return;
+    const target = childReflections.find((r) => r.id === focusReflectionId);
+    if (target) {
+      setWeatherFilter('all');
+      setSelectedEntry(target);
+    }
+  }, [childReflections, focusReflectionId]);
 
   // Mark reflections read for this staff member when viewing 夜空 or 記録
   useEffect(() => {
@@ -131,7 +169,7 @@ export function StaffChildDetailScreen({
     }
   }, [activeStaffId, activeTab, child.id, latestReflectionTs, markChildReflectionsRead]);
 
-  // Mark staff notes read for this staff member when viewing 支援者記録
+  // Mark staff notes read for this staff member when viewing 育成記録
   useEffect(() => {
     if (activeTab === 'notes' && latestStaffNoteTs) {
       markChildStaffNotesRead(activeStaffId, child.id, latestStaffNoteTs);
@@ -214,7 +252,7 @@ export function StaffChildDetailScreen({
               className="text-muted num-tabular"
               style={{ marginTop: '4px', fontSize: '0.86rem' }}
             >
-              夜空の記録：{childReflections.length}件 ／ 支援者記録：{childNotes.length}件
+              夜空の記録：{childReflections.length}件 ／ 育成記録：{childNotes.length}件
             </div>
           </div>
 
@@ -238,7 +276,7 @@ export function StaffChildDetailScreen({
               className="btn btn-sm btn-outline"
               onClick={() => exportStaffNotesCsv(data, child.id)}
             >
-              支援者記録CSV出力
+              育成記録CSV出力
             </button>
             <button
               type="button"
@@ -468,7 +506,7 @@ export function StaffChildDetailScreen({
           className={`tab-item ${activeTab === 'notes' ? 'is-active' : ''}`}
           onClick={() => setActiveTab('notes')}
         >
-          支援者記録（{childNotes.length}）
+          育成記録（{childNotes.length}）
           {unreadStaffNotes && (
             <span
               className="fact-pill"
@@ -482,6 +520,36 @@ export function StaffChildDetailScreen({
               }}
             >
               未読
+            </span>
+          )}
+          {unreadComments && (
+            <span
+              className="fact-pill"
+              style={{
+                marginLeft: '6px',
+                padding: '1px 7px',
+                fontSize: '0.72rem',
+                backgroundColor: 'var(--green-50)',
+                borderColor: 'var(--green-200)',
+                color: 'var(--green-800)',
+              }}
+            >
+              コメントあり
+            </span>
+          )}
+          {unreadReplies && (
+            <span
+              className="fact-pill"
+              style={{
+                marginLeft: '6px',
+                padding: '1px 7px',
+                fontSize: '0.72rem',
+                backgroundColor: 'var(--green-50)',
+                borderColor: 'var(--green-200)',
+                color: 'var(--green-800)',
+              }}
+            >
+              返信あり
             </span>
           )}
         </button>
@@ -634,6 +702,8 @@ export function StaffChildDetailScreen({
           notes={childNotes}
           activeStaffId={activeStaffId}
           activeStaffName={activeStaffName}
+          focusNoteId={focusNoteId}
+          autoOpenComments={autoOpenComments}
         />
       )}
 
@@ -655,7 +725,7 @@ export function StaffChildDetailScreen({
       <ConfirmDialog
         isOpen={confirmDeleteChild}
         title="こどもの削除"
-        message={`「${child.name}」の登録情報および関連するすべての記録（夜空・秘密ポケット・支援者記録）を削除しますか？`}
+        message={`「${child.name}」の登録情報および関連するすべての記録（夜空・秘密ポケット・育成記録）を削除しますか？`}
         confirmLabel="削除する"
         onConfirm={() => {
           setConfirmDeleteChild(false);

@@ -6,6 +6,10 @@ import { formatDateJa, toMonthKey } from '../../utils/dateUtils';
 import { exportChildrenJson, exportReflectionsCsv } from '../../utils/exportData';
 import { getCurrentGradeLabel, getCurrentGradeState } from '../../utils/gradeUtils';
 import {
+  hasUnreadCommentsForChild,
+  hasUnreadRepliesForChild,
+} from '../../utils/notificationState';
+import {
   getAffiliationName,
   hasUnreadReflections,
   hasUnreadStaffNotes,
@@ -85,6 +89,16 @@ export function StaffChildListScreen({
         activeStaffId,
         child.id
       );
+      const unreadComments = hasUnreadCommentsForChild(
+        notes,
+        data.noteCommentReadState,
+        activeStaffId
+      );
+      const unreadReplies = hasUnreadRepliesForChild(
+        notes,
+        data.noteCommentReadState,
+        activeStaffId
+      );
 
       const currentGrade = getCurrentGradeLabel(child, now);
 
@@ -97,6 +111,8 @@ export function StaffChildListScreen({
         staffNoteCount: notes.length,
         unreadReflections,
         unreadStaffNotes,
+        unreadComments,
+        unreadReplies,
         monthCount,
         latestDateKey: latest?.dateKey ?? null,
         latestHandover,
@@ -108,6 +124,7 @@ export function StaffChildListScreen({
     currentMonthKey,
     data.affiliations,
     data.children,
+    data.noteCommentReadState,
     data.reflections,
     data.staffNotes,
     data.staffReadState,
@@ -365,7 +382,7 @@ export function StaffChildListScreen({
         >
           {hasAnyFilter
             ? `${filteredSummaries.length}名表示中 / 全${childSummaries.length}名`
-            : '※「記録あり」「支援者記録あり」はログイン中の職員にとって未確認の記録を示します。'}
+            : '※「記録あり」「育成記録あり」「コメントあり」「返信あり」はログイン中の職員にとって未確認の記録・やりとりを示します。'}
         </div>
       </div>
 
@@ -392,6 +409,8 @@ export function StaffChildListScreen({
               staffNoteCount,
               unreadReflections,
               unreadStaffNotes,
+              unreadComments,
+              unreadReplies,
               monthCount,
               latestDateKey,
               latestHandover,
@@ -449,7 +468,33 @@ export function StaffChildListScreen({
                             fontWeight: 600,
                           }}
                         >
-                          支援者記録あり
+                          育成記録あり
+                        </span>
+                      )}
+                      {unreadComments && (
+                        <span
+                          className="fact-pill"
+                          style={{
+                            backgroundColor: 'var(--green-50)',
+                            borderColor: 'var(--green-200)',
+                            color: 'var(--green-800)',
+                            fontWeight: 600,
+                          }}
+                        >
+                          コメントあり
+                        </span>
+                      )}
+                      {unreadReplies && (
+                        <span
+                          className="fact-pill"
+                          style={{
+                            backgroundColor: 'var(--green-50)',
+                            borderColor: 'var(--green-200)',
+                            color: 'var(--green-800)',
+                            fontWeight: 600,
+                          }}
+                        >
+                          返信あり
                         </span>
                       )}
                     </div>
@@ -460,7 +505,7 @@ export function StaffChildListScreen({
                     >
                       最終記録：{latestDateKey ? formatDateJa(latestDateKey) : 'なし'}
                       {' ／ '}今月：{monthCount}件（累計 {totalCount}件）
-                      {' ／ '}支援者記録：{staffNoteCount}件
+                      {' ／ '}育成記録：{staffNoteCount}件
                     </div>
 
                     {/* Strictly factual observation signs */}
@@ -886,7 +931,7 @@ export function StaffChildListScreen({
         title="こどもの削除"
         message={
           pendingDeleteChild
-            ? `「${pendingDeleteChild.name}」の登録情報および関連するすべての記録（夜空・秘密ポケット・支援者記録）を削除しますか？`
+            ? `「${pendingDeleteChild.name}」の登録情報および関連するすべての記録（夜空・秘密ポケット・育成記録）を削除しますか？`
             : ''
         }
         confirmLabel="削除する"

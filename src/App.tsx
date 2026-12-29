@@ -5,8 +5,13 @@ import { ChildRecordScreen } from './components/child/ChildRecordScreen';
 import { ChildSecretPocketScreen } from './components/child/ChildSecretPocketScreen';
 import { ChildShell, ChildTab } from './components/child/ChildShell';
 import { ChildSkyScreen } from './components/child/ChildSkyScreen';
-import { StaffChildDetailScreen } from './components/staff/StaffChildDetailScreen';
+import {
+  StaffChildDetailScreen,
+  StaffChildTab,
+} from './components/staff/StaffChildDetailScreen';
 import { StaffChildListScreen } from './components/staff/StaffChildListScreen';
+import { StaffDashboardScreen } from './components/staff/StaffDashboardScreen';
+import { StaffGrowthScreen } from './components/staff/StaffGrowthScreen';
 import { StaffHandoverScreen } from './components/staff/StaffHandoverScreen';
 import { StaffLoginScreen } from './components/staff/StaffLoginScreen';
 import { StaffSettingsScreen } from './components/staff/StaffSettingsScreen';
@@ -15,15 +20,25 @@ import { TopScreen } from './components/TopScreen';
 import { AppDataProvider, useAppData } from './context/AppDataContext';
 import { DriveSyncProvider } from './context/DriveSyncContext';
 import { ReflectionEntry } from './types/models';
+import { getUnreadNotificationCount } from './utils/notificationState';
 
 type ChildRoute =
   | { area: 'top' }
   | { area: 'child'; childId: string; tab: ChildTab };
 
 type StaffViewRoute =
+  | { view: 'dashboard' }
   | { view: 'list' }
+  | { view: 'growth' }
   | { view: 'handover' }
-  | { view: 'detail'; childId: string }
+  | {
+      view: 'detail';
+      childId: string;
+      initialTab?: StaffChildTab;
+      focusNoteId?: string;
+      focusReflectionId?: string;
+      autoOpenComments?: boolean;
+    }
   | { view: 'settings' };
 
 function isStaffPath(pathname: string): boolean {
@@ -43,7 +58,7 @@ function AppContent() {
 
   // Staff area state (/staff)
   const [authenticatedStaffId, setAuthenticatedStaffId] = useState<string | null>(null);
-  const [staffRoute, setStaffRoute] = useState<StaffViewRoute>({ view: 'list' });
+  const [staffRoute, setStaffRoute] = useState<StaffViewRoute>({ view: 'dashboard' });
 
   // Sync URL popstate (back/forward)
   useEffect(() => {
@@ -53,7 +68,7 @@ function AppContent() {
       setChildRoute({ area: 'top' });
       setEditingEntry(null);
       setAuthenticatedStaffId(null);
-      setStaffRoute({ view: 'list' });
+      setStaffRoute({ view: 'dashboard' });
     };
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
@@ -82,7 +97,7 @@ function AppContent() {
         <StaffLoginScreen
           onAuthenticated={(member) => {
             setAuthenticatedStaffId(member.id);
-            setStaffRoute({ view: 'list' });
+            setStaffRoute({ view: 'dashboard' });
           }}
         />
       );
@@ -96,20 +111,55 @@ function AppContent() {
     const effectiveView =
       staffRoute.view === 'detail' && !selectedChild ? 'list' : staffRoute.view;
 
+    const unreadNotificationCount = getUnreadNotificationCount(
+      data.notifications,
+      data.notificationReadState,
+      authenticatedStaff.id
+    );
+
     return (
       <StaffShell
         activeStaffName={authenticatedStaff.name}
         activeView={effectiveView}
+        unreadNotificationCount={unreadNotificationCount}
         onNavigate={(view) => setStaffRoute({ view })}
         onLogout={() => {
           setAuthenticatedStaffId(null);
-          setStaffRoute({ view: 'list' });
+          setStaffRoute({ view: 'dashboard' });
         }}
       >
+        {effectiveView === 'dashboard' && (
+          <StaffDashboardScreen
+            activeStaffId={authenticatedStaff.id}
+            activeStaffName={authenticatedStaff.name}
+            onOpenNotificationTarget={(target) =>
+              setStaffRoute({
+                view: 'detail',
+                childId: target.childId,
+                initialTab: target.tab,
+                focusNoteId: target.noteId,
+                focusReflectionId: target.reflectionId,
+                autoOpenComments: target.autoOpenComments,
+              })
+            }
+            onGoToList={() => setStaffRoute({ view: 'list' })}
+            onGoToGrowth={() => setStaffRoute({ view: 'growth' })}
+          />
+        )}
+
         {effectiveView === 'list' && (
           <StaffChildListScreen
             activeStaffId={authenticatedStaff.id}
             onSelectChild={(childId) => setStaffRoute({ view: 'detail', childId })}
+          />
+        )}
+
+        {effectiveView === 'growth' && (
+          <StaffGrowthScreen
+            activeStaffId={authenticatedStaff.id}
+            activeStaffName={authenticatedStaff.name}
+            onBackToList={() => setStaffRoute({ view: 'list' })}
+            onOpenChildDetail={(childId) => setStaffRoute({ view: 'detail', childId })}
           />
         )}
 
@@ -125,6 +175,14 @@ function AppContent() {
             activeStaffId={authenticatedStaff.id}
             activeStaffName={authenticatedStaff.name}
             onBackToList={() => setStaffRoute({ view: 'list' })}
+            initialTab={staffRoute.view === 'detail' ? staffRoute.initialTab : undefined}
+            focusNoteId={staffRoute.view === 'detail' ? staffRoute.focusNoteId : undefined}
+            focusReflectionId={
+              staffRoute.view === 'detail' ? staffRoute.focusReflectionId : undefined
+            }
+            autoOpenComments={
+              staffRoute.view === 'detail' ? staffRoute.autoOpenComments : undefined
+            }
           />
         )}
 

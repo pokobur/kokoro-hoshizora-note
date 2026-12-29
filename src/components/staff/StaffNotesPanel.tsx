@@ -1,7 +1,16 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useAppData } from '../../context/AppDataContext';
-import { ChildProfile, StaffNote } from '../../types/models';
-import { formatDateJa, toDateKey } from '../../utils/dateUtils';
+import {
+  ChildProfile,
+  StaffNote,
+  StaffNoteComment,
+  StaffNoteReply,
+} from '../../types/models';
+import { formatDateJa, formatDateTimeJa, toDateKey } from '../../utils/dateUtils';
+import {
+  hasUnreadCommentsForNote,
+  hasUnreadRepliesForNote,
+} from '../../utils/notificationState';
 import { ConfirmDialog } from '../common/ConfirmDialog';
 
 interface StaffNotesPanelProps {
@@ -9,9 +18,16 @@ interface StaffNotesPanelProps {
   notes: StaffNote[];
   activeStaffId: string;
   activeStaffName: string;
+  focusNoteId?: string;
+  autoOpenComments?: boolean;
 }
 
 type NotesFilterMode = 'recent' | 'date' | 'all';
+
+type PendingDeleteTarget =
+  | { kind: 'note'; note: StaffNote }
+  | { kind: 'comment'; noteId: string; comment: StaffNoteComment }
+  | { kind: 'reply'; noteId: string; commentId: string; reply: StaffNoteReply };
 
 const RECENT_LIMIT = 3;
 
@@ -20,11 +36,23 @@ export function StaffNotesPanel({
   notes,
   activeStaffId,
   activeStaffName,
+  focusNoteId,
+  autoOpenComments,
 }: StaffNotesPanelProps) {
-  const { addStaffNote, updateStaffNote, deleteStaffNote } = useAppData();
+  const {
+    data,
+    addStaffNote,
+    updateStaffNote,
+    deleteStaffNote,
+    addStaffNoteComment,
+    deleteStaffNoteComment,
+    addStaffNoteReply,
+    deleteStaffNoteReply,
+    markNoteCommentsAndRepliesRead,
+  } = useAppData();
 
   const [editingNote, setEditingNote] = useState<StaffNote | null>(null);
-  const [pendingDeleteNote, setPendingDeleteNote] = useState<StaffNote | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<PendingDeleteTarget | null>(null);
   const [dateKey, setDateKey] = useState(() => toDateKey(new Date()));
   const [observation, setObservation] = useState('');
   const [interaction, setInteraction] = useState('');
@@ -38,6 +66,15 @@ export function StaffNotesPanel({
     const sorted = [...notes].sort((a, b) => b.dateKey.localeCompare(a.dateKey));
     return sorted[0]?.dateKey ?? toDateKey(new Date());
   });
+
+  // Comment & reply UI state per note
+  const [expandedNoteIds, setExpandedNoteIds] = useState<Record<string, boolean>>({});
+  const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>({});
+  const [replyingTo, setReplyingTo] = useState<{
+    noteId: string;
+    commentId: string;
+  } | null>(null);
+  const [replyDraft, setReplyDraft] = useState('');
 
   const sortedAllNotes = useMemo(() => {
     const base = [...notes].sort(
@@ -73,6 +110,57 @@ export function StaffNotesPanel({
     }
     return sortedAllNotes;
   }, [filterMode, selectedDateKey, sortedAllNotes]);
+
+  // Deep-link to a specific note / comment thread from notifications
+  useEffect(() => {
+    if (!focusNoteId) return;
+    const target = notes.find((n) => n.id === focusNoteId);
+    if (!target) return;
+
+    if (onlyHandover && target.handover.trim().length === 0) {
+      setOnlyHandover(false);
+    }
+
+    const isInRecent = notes
+      .slice()
+      .sort(
+        (a, b) =>
+          b.dateKey.localeCompare(a.dateKey) || b.createdAt.localeCompare(a.createdAt)
+      )
+      .slice(0, RECENT_LIMIT)
+      .some((n) => n.id === focusNoteId);
+
+    if (!isInRecent) {
+      setFilterMode('all');
+    }
+
+    if (autoOpenComments) {
+      setExpandedNoteIds((prev) => ({ ...prev, [focusNoteId]: true }));
+      if (
+        hasUnreadCommentsForNote(target, data.noteCommentReadState, activeStaffId) ||
+        hasUnreadRepliesForNote(target, data.noteCommentReadState, activeStaffId)
+      ) {
+        markNoteCommentsAndRepliesRead(activeStaffId, focusNoteId);
+      }
+    }
+
+    const timer = window.setTimeout(() => {
+      const el = document.getElementById(`staff-note-${focusNoteId}`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }, 60);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    activeStaffId,
+    autoOpenComments,
+    data.noteCommentReadState,
+    focusNoteId,
+    markNoteCommentsAndRepliesRead,
+    notes,
+    onlyHandover,
+  ]);
 
   const currentDateIdx = availableDates.findIndex((d) => d.dateKey === selectedDateKey);
   const hasOlderDate =
@@ -145,6 +233,41 @@ export function StaffNotesPanel({
     resetForm();
   };
 
+  const handleToggleComments = (note: StaffNote) => {
+    const isCurrentlyOpen = Boolean(expandedNoteIds[note.id]);
+    const nextOpen = !isCurrentlyOpen;
+    setExpandedNoteIds((prev) => ({ ...prev, [note.id]: nextOpen }));
+    if (
+      nextOpen &&
+      (hasUnreadCommentsForNote(note, data.noteCommentReadState, activeStaffId) ||
+        hasUnreadRepliesForNote(note, data.noteCommentReadState, activeStaffId))
+    ) {
+      markNoteCommentsAndRepliesRead(activeStaffId, note.id);
+    }
+  };
+
+  const handleSubmitComment = (e: React.FormEvent, noteId: string) => {
+    e.preventDefault();
+    const body = (commentDrafts[noteId] ?? '').trim();
+    if (!body) return;
+    addStaffNoteComment(noteId, activeStaffId, activeStaffName, body);
+    setCommentDrafts((prev) => ({ ...prev, [noteId]: '' }));
+    setExpandedNoteIds((prev) => ({ ...prev, [noteId]: true }));
+  };
+
+  const handleSubmitReply = (
+    e: React.FormEvent,
+    noteId: string,
+    commentId: string
+  ) => {
+    e.preventDefault();
+    const body = replyDraft.trim();
+    if (!body) return;
+    addStaffNoteReply(noteId, commentId, activeStaffId, activeStaffName, body);
+    setReplyDraft('');
+    setReplyingTo(null);
+  };
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
       <form onSubmit={handleSubmit} className="card-panel">
@@ -162,10 +285,10 @@ export function StaffNotesPanel({
         >
           <div>
             <h2 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 600 }}>
-              {editingNote ? '支援者記録を編集' : '新しい支援者記録'}
+              {editingNote ? '育成記録を編集' : '新しい育成記録'}
             </h2>
             <div className="text-muted" style={{ fontSize: '0.82rem', marginTop: '2px' }}>
-              こども画面には表示されず、支援者同士で引き継ぎます。
+              こども画面には表示されず、職員同士で引き継ぎます。
             </div>
           </div>
           <div className="text-muted" style={{ fontSize: '0.86rem' }}>
@@ -220,7 +343,7 @@ export function StaffNotesPanel({
             <textarea
               id="staff-note-handover"
               className="textarea-field"
-              placeholder="次の担当支援者へ伝えたい配慮・予定・見守りポイント"
+              placeholder="次の担当職員へ伝えたい配慮・予定・見守りポイント"
               value={handover}
               onChange={(e) => setHandover(e.target.value)}
             />
@@ -250,13 +373,13 @@ export function StaffNotesPanel({
               </button>
             )}
             <button type="submit" className="btn btn-primary">
-              {editingNote ? '変更を保存する' : '支援者記録を保存する'}
+              {editingNote ? '変更を保存する' : '育成記録を保存する'}
             </button>
           </div>
         </div>
       </form>
 
-      {/* Existing Staff Notes with Date Filter */}
+      {/* Existing Notes with Date Filter */}
       <section className="card-panel">
         <div
           style={{
@@ -271,7 +394,7 @@ export function StaffNotesPanel({
           }}
         >
           <h2 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 600 }}>
-            これまでの支援者記録（全 {sortedAllNotes.length} 件）
+            これまでの育成記録（全 {sortedAllNotes.length} 件）
           </h2>
           <label
             style={{
@@ -346,7 +469,11 @@ export function StaffNotesPanel({
               marginBottom: '16px',
             }}
           >
-            <label htmlFor="staff-notes-date-picker" className="text-muted" style={{ fontSize: '0.84rem' }}>
+            <label
+              htmlFor="staff-notes-date-picker"
+              className="text-muted"
+              style={{ fontSize: '0.84rem' }}
+            >
               日付を選択：
             </label>
             <input
@@ -417,113 +544,521 @@ export function StaffNotesPanel({
         {visibleNotes.length === 0 ? (
           <p className="text-muted" style={{ margin: 0 }}>
             {filterMode === 'date'
-              ? `${formatDateJa(selectedDateKey)} の支援者記録はありません。`
-              : '表示できる支援者記録はまだありません。'}
+              ? `${formatDateJa(selectedDateKey)} の育成記録はありません。`
+              : '表示できる育成記録はまだありません。'}
           </p>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-            {visibleNotes.map((note) => (
-              <article
-                key={note.id}
-                style={{
-                  padding: '15px 18px',
-                  border: '1px solid var(--border-light)',
-                  borderRadius: '12px',
-                  backgroundColor: 'var(--bg-page)',
-                }}
-              >
-                <div
+            {visibleNotes.map((note) => {
+              const comments = note.comments ?? [];
+              const totalCommentAndReplyCount =
+                comments.length +
+                comments.reduce((acc, c) => acc + (c.replies?.length ?? 0), 0);
+              const unreadComments = hasUnreadCommentsForNote(
+                note,
+                data.noteCommentReadState,
+                activeStaffId
+              );
+              const unreadReplies = hasUnreadRepliesForNote(
+                note,
+                data.noteCommentReadState,
+                activeStaffId
+              );
+              const isCommentsOpen = Boolean(expandedNoteIds[note.id]);
+              const isFocused = focusNoteId === note.id;
+
+              return (
+                <article
+                  key={note.id}
+                  id={`staff-note-${note.id}`}
                   style={{
-                    display: 'flex',
-                    flexWrap: 'wrap',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    gap: '8px',
-                    marginBottom: '8px',
+                    padding: '15px 18px',
+                    border: isFocused
+                      ? '1.5px solid var(--green-600)'
+                      : '1px solid var(--border-light)',
+                    borderRadius: '12px',
+                    backgroundColor: 'var(--bg-page)',
                   }}
                 >
-                  <div style={{ fontWeight: 600 }}>
-                    {formatDateJa(note.dateKey)}
-                    <span className="text-muted" style={{ marginLeft: '10px', fontWeight: 400 }}>
-                      記録者：{note.authorName}
-                    </span>
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: '8px',
+                      marginBottom: '8px',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        alignItems: 'center',
+                        gap: '8px',
+                        fontWeight: 600,
+                      }}
+                    >
+                      <span>{formatDateJa(note.dateKey)}</span>
+                      <span className="text-muted" style={{ fontWeight: 400 }}>
+                        記録者：{note.authorName}
+                      </span>
+                      {unreadComments && (
+                        <span
+                          className="fact-pill"
+                          style={{
+                            backgroundColor: 'var(--green-50)',
+                            borderColor: 'var(--green-200)',
+                            color: 'var(--green-800)',
+                            fontWeight: 600,
+                            fontSize: '0.76rem',
+                          }}
+                        >
+                          コメントあり
+                        </span>
+                      )}
+                      {unreadReplies && (
+                        <span
+                          className="fact-pill"
+                          style={{
+                            backgroundColor: 'var(--green-50)',
+                            borderColor: 'var(--green-200)',
+                            color: 'var(--green-800)',
+                            fontWeight: 600,
+                            fontSize: '0.76rem',
+                          }}
+                        >
+                          返信あり
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ display: 'flex', gap: '10px' }}>
+                      <button
+                        type="button"
+                        className="btn-link-quiet"
+                        onClick={() => handleStartEdit(note)}
+                      >
+                        編集
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-link-quiet"
+                        onClick={() => setPendingDelete({ kind: 'note', note })}
+                      >
+                        削除
+                      </button>
+                    </div>
                   </div>
-                  <div style={{ display: 'flex', gap: '10px' }}>
+
+                  {note.observation && (
+                    <div style={{ marginBottom: '8px' }}>
+                      <div className="text-muted" style={{ fontSize: '0.8rem' }}>
+                        様子（事実）
+                      </div>
+                      <div style={{ whiteSpace: 'pre-wrap' }}>{note.observation}</div>
+                    </div>
+                  )}
+
+                  {note.interaction && (
+                    <div style={{ marginBottom: '8px' }}>
+                      <div className="text-muted" style={{ fontSize: '0.8rem' }}>
+                        関わり・反応・気になったこと
+                      </div>
+                      <div style={{ whiteSpace: 'pre-wrap' }}>{note.interaction}</div>
+                    </div>
+                  )}
+
+                  {note.handover && (
+                    <div
+                      className="handover-box"
+                      style={{ marginBottom: note.freeNote ? '8px' : 0 }}
+                    >
+                      <div style={{ fontSize: '0.8rem', fontWeight: 600 }}>
+                        引き継ぎ
+                      </div>
+                      <div style={{ whiteSpace: 'pre-wrap' }}>{note.handover}</div>
+                    </div>
+                  )}
+
+                  {note.freeNote && (
+                    <div>
+                      <div className="text-muted" style={{ fontSize: '0.8rem' }}>
+                        自由記述
+                      </div>
+                      <div style={{ whiteSpace: 'pre-wrap' }}>{note.freeNote}</div>
+                    </div>
+                  )}
+
+                  {/* Comment & Reply Toggle */}
+                  <div
+                    style={{
+                      marginTop: '12px',
+                      paddingTop: '10px',
+                      borderTop: '1px solid var(--border-light)',
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '8px',
+                    }}
+                  >
                     <button
                       type="button"
-                      className="btn-link-quiet"
-                      onClick={() => handleStartEdit(note)}
+                      className="btn btn-sm btn-outline"
+                      onClick={() => handleToggleComments(note)}
                     >
-                      編集
+                      {isCommentsOpen
+                        ? `コメント・返信をとじる（${totalCommentAndReplyCount}件）`
+                        : totalCommentAndReplyCount > 0
+                        ? `コメント・返信をみる（${totalCommentAndReplyCount}件）`
+                        : 'コメントを書く'}
                     </button>
-                    <button
-                      type="button"
-                      className="btn-link-quiet"
-                      onClick={() => setPendingDeleteNote(note)}
+                    {!isCommentsOpen && (unreadComments || unreadReplies) && (
+                      <span className="text-muted" style={{ fontSize: '0.78rem' }}>
+                        未読のやりとりがあります
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Expanded Comment Thread */}
+                  {isCommentsOpen && (
+                    <div
+                      style={{
+                        marginTop: '12px',
+                        padding: '14px',
+                        borderRadius: '10px',
+                        backgroundColor: 'var(--bg-card)',
+                        border: '1px solid var(--border-light)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '12px',
+                      }}
                     >
-                      削除
-                    </button>
-                  </div>
-                </div>
+                      {comments.length === 0 ? (
+                        <p className="text-muted" style={{ margin: 0, fontSize: '0.84rem' }}>
+                          まだコメントはありません。
+                        </p>
+                      ) : (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                          {comments.map((comment) => {
+                            const isOwnComment = comment.authorStaffId === activeStaffId;
+                            const isReplyingHere =
+                              replyingTo?.noteId === note.id &&
+                              replyingTo?.commentId === comment.id;
 
-                {note.observation && (
-                  <div style={{ marginBottom: '8px' }}>
-                    <div className="text-muted" style={{ fontSize: '0.8rem' }}>
-                      様子（事実）
+                            return (
+                              <div
+                                key={comment.id}
+                                style={{
+                                  padding: '10px 12px',
+                                  borderRadius: '8px',
+                                  border: '1px solid var(--border-light)',
+                                  backgroundColor: 'var(--bg-page)',
+                                }}
+                              >
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    flexWrap: 'wrap',
+                                    justifyContent: 'space-between',
+                                    alignItems: 'center',
+                                    gap: '6px',
+                                    marginBottom: '4px',
+                                  }}
+                                >
+                                  <div style={{ fontSize: '0.84rem' }}>
+                                    <strong>{comment.authorName}</strong>
+                                    <span
+                                      className="text-muted num-tabular"
+                                      style={{ marginLeft: '8px', fontSize: '0.78rem' }}
+                                    >
+                                      {formatDateTimeJa(comment.createdAt)}
+                                    </span>
+                                  </div>
+                                  <div style={{ display: 'flex', gap: '10px' }}>
+                                    <button
+                                      type="button"
+                                      className="btn-link-quiet"
+                                      style={{ fontSize: '0.8rem' }}
+                                      onClick={() => {
+                                        if (isReplyingHere) {
+                                          setReplyingTo(null);
+                                          setReplyDraft('');
+                                        } else {
+                                          setReplyingTo({
+                                            noteId: note.id,
+                                            commentId: comment.id,
+                                          });
+                                          setReplyDraft('');
+                                        }
+                                      }}
+                                    >
+                                      {isReplyingHere ? '返信をとじる' : '返信する'}
+                                    </button>
+                                    {isOwnComment && (
+                                      <button
+                                        type="button"
+                                        className="btn-link-quiet"
+                                        style={{ fontSize: '0.8rem' }}
+                                        onClick={() =>
+                                          setPendingDelete({
+                                            kind: 'comment',
+                                            noteId: note.id,
+                                            comment,
+                                          })
+                                        }
+                                      >
+                                        削除
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+
+                                <div
+                                  style={{
+                                    whiteSpace: 'pre-wrap',
+                                    fontSize: '0.9rem',
+                                  }}
+                                >
+                                  {comment.body}
+                                </div>
+
+                                {/* Replies under this parent comment */}
+                                {(comment.replies?.length ?? 0) > 0 && (
+                                  <div
+                                    style={{
+                                      marginTop: '10px',
+                                      paddingLeft: '12px',
+                                      borderLeft: '2px solid var(--green-200)',
+                                      display: 'flex',
+                                      flexDirection: 'column',
+                                      gap: '8px',
+                                    }}
+                                  >
+                                    {comment.replies.map((reply) => {
+                                      const isOwnReply =
+                                        reply.authorStaffId === activeStaffId;
+                                      return (
+                                        <div
+                                          key={reply.id}
+                                          style={{
+                                            padding: '8px 10px',
+                                            borderRadius: '8px',
+                                            backgroundColor: 'var(--bg-card)',
+                                            border: '1px solid var(--border-light)',
+                                          }}
+                                        >
+                                          <div
+                                            className="text-muted"
+                                            style={{
+                                              fontSize: '0.74rem',
+                                              marginBottom: '2px',
+                                            }}
+                                          >
+                                            ↳ {comment.authorName}さんのコメントへの返信
+                                          </div>
+                                          <div
+                                            style={{
+                                              display: 'flex',
+                                              flexWrap: 'wrap',
+                                              justifyContent: 'space-between',
+                                              alignItems: 'center',
+                                              gap: '6px',
+                                              marginBottom: '3px',
+                                            }}
+                                          >
+                                            <div style={{ fontSize: '0.82rem' }}>
+                                              <strong>{reply.authorName}</strong>
+                                              <span
+                                                className="text-muted num-tabular"
+                                                style={{
+                                                  marginLeft: '8px',
+                                                  fontSize: '0.76rem',
+                                                }}
+                                              >
+                                                {formatDateTimeJa(reply.createdAt)}
+                                              </span>
+                                            </div>
+                                            {isOwnReply && (
+                                              <button
+                                                type="button"
+                                                className="btn-link-quiet"
+                                                style={{ fontSize: '0.78rem' }}
+                                                onClick={() =>
+                                                  setPendingDelete({
+                                                    kind: 'reply',
+                                                    noteId: note.id,
+                                                    commentId: comment.id,
+                                                    reply,
+                                                  })
+                                                }
+                                              >
+                                                削除
+                                              </button>
+                                            )}
+                                          </div>
+                                          <div
+                                            style={{
+                                              whiteSpace: 'pre-wrap',
+                                              fontSize: '0.88rem',
+                                            }}
+                                          >
+                                            {reply.body}
+                                          </div>
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+
+                                {/* Reply composer */}
+                                {isReplyingHere && (
+                                  <form
+                                    onSubmit={(e) =>
+                                      handleSubmitReply(e, note.id, comment.id)
+                                    }
+                                    style={{
+                                      marginTop: '10px',
+                                      paddingLeft: '12px',
+                                      borderLeft: '2px solid var(--green-200)',
+                                      display: 'flex',
+                                      flexDirection: 'column',
+                                      gap: '8px',
+                                    }}
+                                  >
+                                    <div
+                                      className="text-muted"
+                                      style={{ fontSize: '0.78rem' }}
+                                    >
+                                      {comment.authorName}さんのコメントへ返信（返信者：
+                                      {activeStaffName}）
+                                    </div>
+                                    <textarea
+                                      className="textarea-field"
+                                      style={{ minHeight: '64px' }}
+                                      placeholder="返信を入力…"
+                                      value={replyDraft}
+                                      onChange={(e) => setReplyDraft(e.target.value)}
+                                    />
+                                    <div
+                                      style={{
+                                        display: 'flex',
+                                        justifyContent: 'flex-end',
+                                        gap: '8px',
+                                      }}
+                                    >
+                                      <button
+                                        type="button"
+                                        className="btn btn-sm btn-outline"
+                                        onClick={() => {
+                                          setReplyingTo(null);
+                                          setReplyDraft('');
+                                        }}
+                                      >
+                                        キャンセル
+                                      </button>
+                                      <button
+                                        type="submit"
+                                        className="btn btn-sm btn-primary"
+                                        disabled={!replyDraft.trim()}
+                                      >
+                                        返信を保存
+                                      </button>
+                                    </div>
+                                  </form>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {/* New comment composer */}
+                      <form
+                        onSubmit={(e) => handleSubmitComment(e, note.id)}
+                        style={{
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '8px',
+                          paddingTop: comments.length > 0 ? '8px' : 0,
+                          borderTop:
+                            comments.length > 0
+                              ? '1px solid var(--border-light)'
+                              : 'none',
+                        }}
+                      >
+                        <div className="text-muted" style={{ fontSize: '0.8rem' }}>
+                          コメントを追加（記録者：{activeStaffName}・日時自動）
+                        </div>
+                        <textarea
+                          className="textarea-field"
+                          style={{ minHeight: '68px' }}
+                          placeholder="この育成記録へのコメントを入力…"
+                          value={commentDrafts[note.id] ?? ''}
+                          onChange={(e) =>
+                            setCommentDrafts((prev) => ({
+                              ...prev,
+                              [note.id]: e.target.value,
+                            }))
+                          }
+                        />
+                        <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                          <button
+                            type="submit"
+                            className="btn btn-sm btn-primary"
+                            disabled={!(commentDrafts[note.id] ?? '').trim()}
+                          >
+                            コメントを保存
+                          </button>
+                        </div>
+                      </form>
                     </div>
-                    <div style={{ whiteSpace: 'pre-wrap' }}>{note.observation}</div>
-                  </div>
-                )}
-
-                {note.interaction && (
-                  <div style={{ marginBottom: '8px' }}>
-                    <div className="text-muted" style={{ fontSize: '0.8rem' }}>
-                      関わり・反応・気になったこと
-                    </div>
-                    <div style={{ whiteSpace: 'pre-wrap' }}>{note.interaction}</div>
-                  </div>
-                )}
-
-                {note.handover && (
-                  <div className="handover-box" style={{ marginBottom: note.freeNote ? '8px' : 0 }}>
-                    <div style={{ fontSize: '0.8rem', fontWeight: 600 }}>引き継ぎ</div>
-                    <div style={{ whiteSpace: 'pre-wrap' }}>{note.handover}</div>
-                  </div>
-                )}
-
-                {note.freeNote && (
-                  <div>
-                    <div className="text-muted" style={{ fontSize: '0.8rem' }}>
-                      自由記述
-                    </div>
-                    <div style={{ whiteSpace: 'pre-wrap' }}>{note.freeNote}</div>
-                  </div>
-                )}
-              </article>
-            ))}
+                  )}
+                </article>
+              );
+            })}
           </div>
         )}
       </section>
 
       <ConfirmDialog
-        isOpen={pendingDeleteNote !== null}
-        title="支援者記録の削除"
+        isOpen={pendingDelete !== null}
+        title={
+          pendingDelete?.kind === 'comment'
+            ? 'コメントの削除'
+            : pendingDelete?.kind === 'reply'
+            ? '返信の削除'
+            : '育成記録の削除'
+        }
         message={
-          pendingDeleteNote
-            ? `${formatDateJa(pendingDeleteNote.dateKey)}（記録者：${pendingDeleteNote.authorName}）の支援者記録を削除しますか？`
+          pendingDelete?.kind === 'note'
+            ? `${formatDateJa(pendingDelete.note.dateKey)}（記録者：${pendingDelete.note.authorName}）の育成記録を削除しますか？`
+            : pendingDelete?.kind === 'comment'
+            ? `${pendingDelete.comment.authorName}さんのコメントを削除しますか？（このコメントへの返信も削除されます）`
+            : pendingDelete?.kind === 'reply'
+            ? `${pendingDelete.reply.authorName}さんの返信を削除しますか？`
             : ''
         }
         confirmLabel="削除する"
         onConfirm={() => {
-          if (pendingDeleteNote) {
-            deleteStaffNote(pendingDeleteNote.id);
-            if (editingNote?.id === pendingDeleteNote.id) {
+          if (!pendingDelete) return;
+          if (pendingDelete.kind === 'note') {
+            deleteStaffNote(pendingDelete.note.id);
+            if (editingNote?.id === pendingDelete.note.id) {
               resetForm();
             }
+          } else if (pendingDelete.kind === 'comment') {
+            deleteStaffNoteComment(pendingDelete.noteId, pendingDelete.comment.id);
+          } else {
+            deleteStaffNoteReply(
+              pendingDelete.noteId,
+              pendingDelete.commentId,
+              pendingDelete.reply.id
+            );
           }
-          setPendingDeleteNote(null);
+          setPendingDelete(null);
         }}
-        onCancel={() => setPendingDeleteNote(null)}
+        onCancel={() => setPendingDelete(null)}
       />
     </div>
   );

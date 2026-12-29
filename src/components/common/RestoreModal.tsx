@@ -180,7 +180,7 @@ export function RestoreModal() {
                   <td className="num-tabular">{selectedPayload.data.reflections.length}件</td>
                 </tr>
                 <tr>
-                  <th>支援者記録</th>
+                  <th>育成記録</th>
                   <td className="num-tabular">{selectedPayload.data.staffNotes.length}件</td>
                 </tr>
               </tbody>

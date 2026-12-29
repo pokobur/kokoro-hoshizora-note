@@ -2,12 +2,21 @@ import { ReactNode } from 'react';
 import { BrandMark } from '../common/BrandMark';
 import { DriveStatusBadge } from '../common/DriveStatusBadge';
 
-export type StaffNavView = 'list' | 'handover' | 'detail' | 'settings';
+export type StaffNavView =
+  | 'dashboard'
+  | 'list'
+  | 'growth'
+  | 'handover'
+  | 'detail'
+  | 'settings';
 
 interface StaffShellProps {
   activeStaffName: string;
   activeView: StaffNavView;
-  onNavigate: (view: 'list' | 'handover' | 'settings') => void;
+  unreadNotificationCount?: number;
+  onNavigate: (
+    view: 'dashboard' | 'list' | 'growth' | 'handover' | 'settings'
+  ) => void;
   onLogout: () => void;
   children: ReactNode;
 }
@@ -15,6 +24,7 @@ interface StaffShellProps {
 export function StaffShell({
   activeStaffName,
   activeView,
+  unreadNotificationCount = 0,
   onNavigate,
   onLogout,
   children,
@@ -53,12 +63,42 @@ export function StaffShell({
             <nav className="nav-links" aria-label="支援者メニュー">
               <button
                 type="button"
+                className={`nav-link ${activeView === 'dashboard' ? 'is-active' : ''}`}
+                onClick={() => onNavigate('dashboard')}
+              >
+                ダッシュボード
+                {unreadNotificationCount > 0 && (
+                  <span
+                    className="fact-pill num-tabular"
+                    style={{
+                      marginLeft: '6px',
+                      padding: '1px 7px',
+                      fontSize: '0.74rem',
+                      backgroundColor: 'var(--green-50)',
+                      borderColor: 'var(--green-200)',
+                      color: 'var(--green-800)',
+                      fontWeight: 600,
+                    }}
+                  >
+                    {unreadNotificationCount}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
                 className={`nav-link ${
                   activeView === 'list' || activeView === 'detail' ? 'is-active' : ''
                 }`}
                 onClick={() => onNavigate('list')}
               >
                 こども一覧
+              </button>
+              <button
+                type="button"
+                className={`nav-link ${activeView === 'growth' ? 'is-active' : ''}`}
+                onClick={() => onNavigate('growth')}
+              >
+                育成記録
               </button>
               <button
                 type="button"

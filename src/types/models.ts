@@ -72,10 +72,28 @@ export interface SecretPocketEntry {
   isSample?: boolean;
 }
 
+export interface StaffNoteReply {
+  id: string;
+  authorStaffId: string;
+  authorName: string;
+  body: string;
+  createdAt: string;
+}
+
+export interface StaffNoteComment {
+  id: string;
+  authorStaffId: string;
+  authorName: string;
+  body: string;
+  createdAt: string;
+  replies: StaffNoteReply[];
+}
+
 export interface StaffNote {
   id: string;
   childId: string;
   dateKey: string;
+  authorStaffId?: string;
   authorName: string;
   observation: string;
   interaction: string;
@@ -83,7 +101,35 @@ export interface StaffNote {
   freeNote: string;
   createdAt: string;
   updatedAt: string;
+  comments?: StaffNoteComment[];
   isSample?: boolean;
+}
+
+export interface StaffNoteCommentReadMarker {
+  lastSeenCommentAt?: string;
+  lastSeenReplyAt?: string;
+}
+
+export type StaffNotificationType =
+  | 'reflection_created'
+  | 'reflection_updated'
+  | 'staff_note_created'
+  | 'note_comment_added'
+  | 'note_reply_added';
+
+export interface StaffNotification {
+  id: string;
+  type: StaffNotificationType;
+  childId: string;
+  childName: string;
+  actorName: string;
+  actorStaffId?: string;
+  noteId?: string;
+  reflectionId?: string;
+  commentId?: string;
+  replyId?: string;
+  preview?: string;
+  createdAt: string;
 }
 
 export interface SecretAccessLog {
@@ -113,4 +159,7 @@ export interface AppDataState {
   secretAccessLogs: SecretAccessLog[];
   staffMembers: StaffMember[];
   staffReadState: Record<string, Record<string, StaffChildReadMarker>>;
+  noteCommentReadState: Record<string, Record<string, StaffNoteCommentReadMarker>>;
+  notifications: StaffNotification[];
+  notificationReadState: Record<string, Record<string, string>>;
 }

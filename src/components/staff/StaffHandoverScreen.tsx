@@ -117,7 +117,7 @@ export function StaffHandoverScreen({ onSelectChild }: StaffHandoverScreenProps)
             引き継ぎ（日別一覧）
           </h1>
           <p className="text-muted" style={{ margin: '4px 0 0' }}>
-            選んだ日の支援者記録と変化のサインをこどもごとにまとめて確認できます。
+            選んだ日の育成記録と変化のサインをこどもごとにまとめて確認できます。
           </p>
         </div>
 
@@ -130,7 +130,7 @@ export function StaffHandoverScreen({ onSelectChild }: StaffHandoverScreenProps)
             fontSize: '0.84rem',
           }}
         >
-          <span className="fact-pill">支援者記録：{dayNoteTotal}件</span>
+          <span className="fact-pill">育成記録：{dayNoteTotal}件</span>
           <span className="fact-pill">こどもの記録：{dayReflectionTotal}件</span>
         </div>
       </div>
@@ -240,7 +240,7 @@ export function StaffHandoverScreen({ onSelectChild }: StaffHandoverScreenProps)
               checked={onlyWithStaffNotes}
               onChange={(e) => setOnlyWithStaffNotes(e.target.checked)}
             />
-            この日に支援者記録があるこどものみ表示
+            この日に育成記録があるこどものみ表示
           </label>
         </div>
       </section>
@@ -255,7 +255,7 @@ export function StaffHandoverScreen({ onSelectChild }: StaffHandoverScreenProps)
       ) : visibleItems.length === 0 ? (
         <div className="card-panel">
           <p className="text-muted" style={{ margin: 0 }}>
-            {formatDateJa(selectedDateKey)} の支援者記録はありません。
+            {formatDateJa(selectedDateKey)} の育成記録はありません。
           </p>
         </div>
       ) : (
@@ -320,7 +320,7 @@ export function StaffHandoverScreen({ onSelectChild }: StaffHandoverScreenProps)
                           fontWeight: 600,
                         }}
                       >
-                        この日の支援者記録あり（{dayStaffNotes.length}件）
+                        この日の育成記録あり（{dayStaffNotes.length}件）
                       </span>
                     )}
                   </div>
@@ -420,7 +420,7 @@ export function StaffHandoverScreen({ onSelectChild }: StaffHandoverScreenProps)
                 {/* Staff Notes on This Day */}
                 {dayStaffNotes.length === 0 ? (
                   <p className="text-muted" style={{ margin: 0, fontSize: '0.88rem' }}>
-                    この日の支援者記録はありません。
+                    この日の育成記録はありません。
                   </p>
                 ) : (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>

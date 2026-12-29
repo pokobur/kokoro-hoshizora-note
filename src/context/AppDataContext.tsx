@@ -18,6 +18,9 @@ import {
   SecretPocketEntry,
   StaffMember,
   StaffNote,
+  StaffNoteComment,
+  StaffNoteReply,
+  StaffNotification,
 } from '../types/models';
 import { toDateKey } from '../utils/dateUtils';
 import { getFiscalYear } from '../utils/gradeUtils';
@@ -41,7 +44,25 @@ function createEmptyData(): AppDataState {
     secretAccessLogs: [],
     staffMembers: [],
     staffReadState: {},
+    noteCommentReadState: {},
+    notifications: [],
+    notificationReadState: {},
   };
+}
+
+const MAX_NOTIFICATIONS = 500;
+
+function buildPreview(text: string): string | undefined {
+  const normalized = text.trim().replace(/\s+/g, ' ');
+  if (!normalized) return undefined;
+  return normalized.length > 60 ? `${normalized.slice(0, 60)}…` : normalized;
+}
+
+function prependNotification(
+  prev: StaffNotification[],
+  item: StaffNotification
+): StaffNotification[] {
+  return [item, ...prev].slice(0, MAX_NOTIFICATIONS);
 }
 
 export interface NewReflectionInput {
@@ -115,6 +136,21 @@ interface AppDataContextType {
     actorStaffId?: string
   ) => void;
   deleteStaffNote: (id: string) => void;
+  addStaffNoteComment: (
+    noteId: string,
+    authorStaffId: string,
+    authorName: string,
+    body: string
+  ) => StaffNoteComment | null;
+  deleteStaffNoteComment: (noteId: string, commentId: string) => void;
+  addStaffNoteReply: (
+    noteId: string,
+    commentId: string,
+    authorStaffId: string,
+    authorName: string,
+    body: string
+  ) => StaffNoteReply | null;
+  deleteStaffNoteReply: (noteId: string, commentId: string, replyId: string) => void;
   markChildReflectionsRead: (
     staffId: string,
     childId: string,
@@ -125,6 +161,9 @@ interface AppDataContextType {
     childId: string,
     latestTimestamp: string
   ) => void;
+  markNoteCommentsAndRepliesRead: (staffId: string, noteId: string) => void;
+  markNotificationRead: (staffId: string, notificationId: string) => void;
+  markAllNotificationsRead: (staffId: string) => void;
   recordSecretAccessLog: (
     childId: string,
     childName: string,
@@ -169,6 +208,39 @@ function purgeLegacySampleItems(state: AppDataState): AppDataState {
     nextReadState[staffId] = filteredChildMap;
   }
 
+  const purgedNotes = state.staffNotes.filter(
+    (n) => !n.isSample && validChildIds.has(n.childId)
+  );
+  const validNoteIds = new Set(purgedNotes.map((n) => n.id));
+
+  const nextCommentReadState: typeof state.noteCommentReadState = {};
+  for (const [staffId, noteMap] of Object.entries(state.noteCommentReadState ?? {})) {
+    if (LEGACY_SAMPLE_STAFF_IDS.has(staffId)) continue;
+    const filteredNoteMap: typeof noteMap = {};
+    for (const [noteId, marker] of Object.entries(noteMap)) {
+      if (validNoteIds.has(noteId)) {
+        filteredNoteMap[noteId] = marker;
+      }
+    }
+    nextCommentReadState[staffId] = filteredNoteMap;
+  }
+
+  const purgedNotifications = (state.notifications ?? []).filter((n) =>
+    validChildIds.has(n.childId)
+  );
+  const validNotifIds = new Set(purgedNotifications.map((n) => n.id));
+  const nextNotifReadState: typeof state.notificationReadState = {};
+  for (const [staffId, notifMap] of Object.entries(state.notificationReadState ?? {})) {
+    if (LEGACY_SAMPLE_STAFF_IDS.has(staffId)) continue;
+    const filteredNotifMap: typeof notifMap = {};
+    for (const [notifId, readAt] of Object.entries(notifMap)) {
+      if (validNotifIds.has(notifId)) {
+        filteredNotifMap[notifId] = readAt;
+      }
+    }
+    nextNotifReadState[staffId] = filteredNotifMap;
+  }
+
   return {
     schemaVersion: 1,
     affiliations: purgedAffiliations,
@@ -183,9 +255,7 @@ function purgeLegacySampleItems(state: AppDataState): AppDataState {
     secretEntries: state.secretEntries.filter(
       (s) => !s.isSample && validChildIds.has(s.childId)
     ),
-    staffNotes: state.staffNotes.filter(
-      (n) => !n.isSample && validChildIds.has(n.childId)
-    ),
+    staffNotes: purgedNotes,
     secretAccessLogs: state.secretAccessLogs.filter((l) => !l.isSample),
     staffMembers: state.staffMembers
       .filter((m) => !LEGACY_SAMPLE_STAFF_IDS.has(m.id))
@@ -195,6 +265,9 @@ function purgeLegacySampleItems(state: AppDataState): AppDataState {
           : m
       ),
     staffReadState: nextReadState,
+    noteCommentReadState: nextCommentReadState,
+    notifications: purgedNotifications,
+    notificationReadState: nextNotifReadState,
   };
 }
 
@@ -372,6 +445,29 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
           delete rest[childId];
           nextReadState[staffId] = rest;
         }
+        const deletedNoteIds = new Set(
+          prev.staffNotes.filter((n) => n.childId === childId).map((n) => n.id)
+        );
+        const nextCommentReadState: typeof prev.noteCommentReadState = {};
+        for (const [staffId, noteMap] of Object.entries(prev.noteCommentReadState ?? {})) {
+          const rest = { ...noteMap };
+          for (const noteId of deletedNoteIds) {
+            delete rest[noteId];
+          }
+          nextCommentReadState[staffId] = rest;
+        }
+        const nextNotifications = (prev.notifications ?? []).filter(
+          (n) => n.childId !== childId
+        );
+        const validNotifIds = new Set(nextNotifications.map((n) => n.id));
+        const nextNotifReadState: typeof prev.notificationReadState = {};
+        for (const [staffId, notifMap] of Object.entries(prev.notificationReadState ?? {})) {
+          const rest: Record<string, string> = {};
+          for (const [notifId, readAt] of Object.entries(notifMap)) {
+            if (validNotifIds.has(notifId)) rest[notifId] = readAt;
+          }
+          nextNotifReadState[staffId] = rest;
+        }
         return {
           ...prev,
           children: prev.children.filter((c) => c.id !== childId),
@@ -379,6 +475,9 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
           secretEntries: prev.secretEntries.filter((s) => s.childId !== childId),
           staffNotes: prev.staffNotes.filter((n) => n.childId !== childId),
           staffReadState: nextReadState,
+          noteCommentReadState: nextCommentReadState,
+          notifications: nextNotifications,
+          notificationReadState: nextNotifReadState,
         };
       });
     },
@@ -506,10 +605,28 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
         createdAt: iso,
         updatedAt: iso,
       };
-      mutateData((prev) => ({
-        ...prev,
-        reflections: [entry, ...prev.reflections],
-      }));
+      mutateData((prev) => {
+        const child = prev.children.find((c) => c.id === input.childId);
+        const childName = child?.name ?? 'こども';
+        const preview = buildPreview(
+          [...input.weathers, ...input.feelings].join('・') || input.freeNote
+        );
+        const notif: StaffNotification = {
+          id: generateId('notif'),
+          type: 'reflection_created',
+          childId: input.childId,
+          childName,
+          actorName: childName,
+          reflectionId: entry.id,
+          ...(preview ? { preview } : {}),
+          createdAt: iso,
+        };
+        return {
+          ...prev,
+          reflections: [entry, ...prev.reflections],
+          notifications: prependNotification(prev.notifications ?? [], notif),
+        };
+      });
       return entry;
     },
     [mutateData]
@@ -518,31 +635,53 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
   const updateReflection = useCallback(
     (id: string, input: Omit<NewReflectionInput, 'childId'>) => {
       const now = new Date().toISOString();
-      mutateData((prev) => ({
-        ...prev,
-        reflections: prev.reflections.map((r) =>
-          r.id === id
-            ? {
-                ...r,
-                depth: input.depth,
-                weathers: [...input.weathers],
-                feelings: [...input.feelings],
-                scenes: [...input.scenes],
-                sceneNote: input.sceneNote.trim(),
-                bodyFeelings: [...input.bodyFeelings],
-                bodyNote: input.bodyNote.trim(),
-                innerPrompt: input.innerPrompt,
-                innerAnswer: input.innerAnswer.trim(),
-                helpOrShowTags: [...input.helpOrShowTags],
-                helpOrShowNote: input.helpOrShowNote.trim(),
-                tomorrowWishTags: [...input.tomorrowWishTags],
-                tomorrowWishNote: input.tomorrowWishNote.trim(),
-                freeNote: input.freeNote.trim(),
-                updatedAt: now,
-              }
-            : r
-        ),
-      }));
+      mutateData((prev) => {
+        const target = prev.reflections.find((r) => r.id === id);
+        let nextNotifications = prev.notifications ?? [];
+        if (target) {
+          const child = prev.children.find((c) => c.id === target.childId);
+          const childName = child?.name ?? 'こども';
+          const preview = buildPreview(
+            [...input.weathers, ...input.feelings].join('・') || input.freeNote
+          );
+          nextNotifications = prependNotification(nextNotifications, {
+            id: generateId('notif'),
+            type: 'reflection_updated',
+            childId: target.childId,
+            childName,
+            actorName: childName,
+            reflectionId: target.id,
+            ...(preview ? { preview } : {}),
+            createdAt: now,
+          });
+        }
+        return {
+          ...prev,
+          reflections: prev.reflections.map((r) =>
+            r.id === id
+              ? {
+                  ...r,
+                  depth: input.depth,
+                  weathers: [...input.weathers],
+                  feelings: [...input.feelings],
+                  scenes: [...input.scenes],
+                  sceneNote: input.sceneNote.trim(),
+                  bodyFeelings: [...input.bodyFeelings],
+                  bodyNote: input.bodyNote.trim(),
+                  innerPrompt: input.innerPrompt,
+                  innerAnswer: input.innerAnswer.trim(),
+                  helpOrShowTags: [...input.helpOrShowTags],
+                  helpOrShowNote: input.helpOrShowNote.trim(),
+                  tomorrowWishTags: [...input.tomorrowWishTags],
+                  tomorrowWishNote: input.tomorrowWishNote.trim(),
+                  freeNote: input.freeNote.trim(),
+                  updatedAt: now,
+                }
+              : r
+          ),
+          notifications: nextNotifications,
+        };
+      });
     },
     [mutateData]
   );
@@ -552,6 +691,9 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
       mutateData((prev) => ({
         ...prev,
         reflections: prev.reflections.filter((r) => r.id !== id),
+        notifications: (prev.notifications ?? []).filter(
+          (n) => n.reflectionId !== id
+        ),
       }));
     },
     [mutateData]
@@ -603,6 +745,7 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
         id: generateId('note'),
         childId: input.childId,
         dateKey: input.dateKey,
+        ...(actorStaffId ? { authorStaffId: actorStaffId } : {}),
         authorName: input.authorName,
         observation: input.observation.trim(),
         interaction: input.interaction.trim(),
@@ -610,6 +753,7 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
         freeNote: input.freeNote.trim(),
         createdAt: now,
         updatedAt: now,
+        comments: [],
       };
       mutateData((prev) => {
         const nextReadState = { ...prev.staffReadState };
@@ -621,10 +765,27 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
           };
           nextReadState[actorStaffId] = staffMap;
         }
+        const child = prev.children.find((c) => c.id === input.childId);
+        const childName = child?.name ?? 'こども';
+        const preview = buildPreview(
+          note.handover || note.observation || note.interaction || note.freeNote
+        );
+        const notif: StaffNotification = {
+          id: generateId('notif'),
+          type: 'staff_note_created',
+          childId: input.childId,
+          childName,
+          actorName: input.authorName,
+          ...(actorStaffId ? { actorStaffId } : {}),
+          noteId: note.id,
+          ...(preview ? { preview } : {}),
+          createdAt: now,
+        };
         return {
           ...prev,
           staffNotes: [note, ...prev.staffNotes],
           staffReadState: nextReadState,
+          notifications: prependNotification(prev.notifications ?? [], notif),
         };
       });
       return note;
@@ -674,9 +835,196 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
 
   const deleteStaffNote = useCallback(
     (id: string) => {
+      mutateData((prev) => {
+        const nextCommentReadState: typeof prev.noteCommentReadState = {};
+        for (const [staffId, noteMap] of Object.entries(prev.noteCommentReadState ?? {})) {
+          const rest = { ...noteMap };
+          delete rest[id];
+          nextCommentReadState[staffId] = rest;
+        }
+        return {
+          ...prev,
+          staffNotes: prev.staffNotes.filter((n) => n.id !== id),
+          noteCommentReadState: nextCommentReadState,
+          notifications: (prev.notifications ?? []).filter((n) => n.noteId !== id),
+        };
+      });
+    },
+    [mutateData]
+  );
+
+  const addStaffNoteComment = useCallback(
+    (
+      noteId: string,
+      authorStaffId: string,
+      authorName: string,
+      body: string
+    ): StaffNoteComment | null => {
+      const trimmed = body.trim();
+      if (!trimmed || !noteId || !authorStaffId) return null;
+      const now = new Date().toISOString();
+      const comment: StaffNoteComment = {
+        id: generateId('cmt'),
+        authorStaffId,
+        authorName,
+        body: trimmed,
+        createdAt: now,
+        replies: [],
+      };
+      mutateData((prev) => {
+        const targetNote = prev.staffNotes.find((n) => n.id === noteId);
+        if (!targetNote) return prev;
+        const child = prev.children.find((c) => c.id === targetNote.childId);
+        const childName = child?.name ?? 'こども';
+        const preview = buildPreview(trimmed);
+        const nextCommentReadState = { ...(prev.noteCommentReadState ?? {}) };
+        const staffMap = { ...(nextCommentReadState[authorStaffId] ?? {}) };
+        staffMap[noteId] = {
+          ...(staffMap[noteId] ?? {}),
+          lastSeenCommentAt: now,
+        };
+        nextCommentReadState[authorStaffId] = staffMap;
+
+        const notif: StaffNotification = {
+          id: generateId('notif'),
+          type: 'note_comment_added',
+          childId: targetNote.childId,
+          childName,
+          actorName: authorName,
+          actorStaffId: authorStaffId,
+          noteId,
+          commentId: comment.id,
+          ...(preview ? { preview } : {}),
+          createdAt: now,
+        };
+
+        return {
+          ...prev,
+          staffNotes: prev.staffNotes.map((n) =>
+            n.id === noteId
+              ? { ...n, comments: [...(n.comments ?? []), comment] }
+              : n
+          ),
+          noteCommentReadState: nextCommentReadState,
+          notifications: prependNotification(prev.notifications ?? [], notif),
+        };
+      });
+      return comment;
+    },
+    [mutateData]
+  );
+
+  const deleteStaffNoteComment = useCallback(
+    (noteId: string, commentId: string) => {
       mutateData((prev) => ({
         ...prev,
-        staffNotes: prev.staffNotes.filter((n) => n.id !== id),
+        staffNotes: prev.staffNotes.map((n) =>
+          n.id === noteId
+            ? {
+                ...n,
+                comments: (n.comments ?? []).filter((c) => c.id !== commentId),
+              }
+            : n
+        ),
+        notifications: (prev.notifications ?? []).filter(
+          (n) => n.commentId !== commentId
+        ),
+      }));
+    },
+    [mutateData]
+  );
+
+  const addStaffNoteReply = useCallback(
+    (
+      noteId: string,
+      commentId: string,
+      authorStaffId: string,
+      authorName: string,
+      body: string
+    ): StaffNoteReply | null => {
+      const trimmed = body.trim();
+      if (!trimmed || !noteId || !commentId || !authorStaffId) return null;
+      const now = new Date().toISOString();
+      const reply: StaffNoteReply = {
+        id: generateId('rep'),
+        authorStaffId,
+        authorName,
+        body: trimmed,
+        createdAt: now,
+      };
+      mutateData((prev) => {
+        const targetNote = prev.staffNotes.find((n) => n.id === noteId);
+        if (!targetNote) return prev;
+        const child = prev.children.find((c) => c.id === targetNote.childId);
+        const childName = child?.name ?? 'こども';
+        const preview = buildPreview(trimmed);
+        const nextCommentReadState = { ...(prev.noteCommentReadState ?? {}) };
+        const staffMap = { ...(nextCommentReadState[authorStaffId] ?? {}) };
+        staffMap[noteId] = {
+          ...(staffMap[noteId] ?? {}),
+          lastSeenReplyAt: now,
+        };
+        nextCommentReadState[authorStaffId] = staffMap;
+
+        const notif: StaffNotification = {
+          id: generateId('notif'),
+          type: 'note_reply_added',
+          childId: targetNote.childId,
+          childName,
+          actorName: authorName,
+          actorStaffId: authorStaffId,
+          noteId,
+          commentId,
+          replyId: reply.id,
+          ...(preview ? { preview } : {}),
+          createdAt: now,
+        };
+
+        return {
+          ...prev,
+          staffNotes: prev.staffNotes.map((n) =>
+            n.id === noteId
+              ? {
+                  ...n,
+                  comments: (n.comments ?? []).map((c) =>
+                    c.id === commentId
+                      ? { ...c, replies: [...(c.replies ?? []), reply] }
+                      : c
+                  ),
+                }
+              : n
+          ),
+          noteCommentReadState: nextCommentReadState,
+          notifications: prependNotification(prev.notifications ?? [], notif),
+        };
+      });
+      return reply;
+    },
+    [mutateData]
+  );
+
+  const deleteStaffNoteReply = useCallback(
+    (noteId: string, commentId: string, replyId: string) => {
+      mutateData((prev) => ({
+        ...prev,
+        staffNotes: prev.staffNotes.map((n) =>
+          n.id === noteId
+            ? {
+                ...n,
+                comments: (n.comments ?? []).map((c) =>
+                  c.id === commentId
+                    ? {
+                        ...c,
+                        replies: (c.replies ?? []).filter((r) => r.id !== replyId),
+                      }
+                    : c
+                ),
+              }
+            : n
+        ),
+        notifications: (prev.notifications ?? []).filter(
+          (n) => n.replyId !== replyId
+        ),
       }));
     },
     [mutateData]
@@ -728,6 +1076,108 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
       });
     },
     []
+  );
+
+  const markNoteCommentsAndRepliesRead = useCallback(
+    (staffId: string, noteId: string) => {
+      if (!staffId || !noteId) return;
+      mutateData((prev) => {
+        const note = prev.staffNotes.find((n) => n.id === noteId);
+        if (!note) return prev;
+        let latestComment = '';
+        let latestReply = '';
+        for (const comment of note.comments ?? []) {
+          if (comment.authorStaffId !== staffId && comment.createdAt > latestComment) {
+            latestComment = comment.createdAt;
+          }
+          for (const reply of comment.replies ?? []) {
+            if (reply.authorStaffId !== staffId && reply.createdAt > latestReply) {
+              latestReply = reply.createdAt;
+            }
+          }
+        }
+        const existing = prev.noteCommentReadState?.[staffId]?.[noteId] ?? {};
+        const nextCommentSeen =
+          latestComment && (!existing.lastSeenCommentAt || latestComment > existing.lastSeenCommentAt)
+            ? latestComment
+            : existing.lastSeenCommentAt;
+        const nextReplySeen =
+          latestReply && (!existing.lastSeenReplyAt || latestReply > existing.lastSeenReplyAt)
+            ? latestReply
+            : existing.lastSeenReplyAt;
+        if (
+          nextCommentSeen === existing.lastSeenCommentAt &&
+          nextReplySeen === existing.lastSeenReplyAt
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          noteCommentReadState: {
+            ...(prev.noteCommentReadState ?? {}),
+            [staffId]: {
+              ...(prev.noteCommentReadState?.[staffId] ?? {}),
+              [noteId]: {
+                ...(nextCommentSeen ? { lastSeenCommentAt: nextCommentSeen } : {}),
+                ...(nextReplySeen ? { lastSeenReplyAt: nextReplySeen } : {}),
+              },
+            },
+          },
+        };
+      });
+    },
+    [mutateData]
+  );
+
+  const markNotificationRead = useCallback(
+    (staffId: string, notificationId: string) => {
+      if (!staffId || !notificationId) return;
+      const now = new Date().toISOString();
+      mutateData((prev) => {
+        if (prev.notificationReadState?.[staffId]?.[notificationId]) {
+          return prev;
+        }
+        return {
+          ...prev,
+          notificationReadState: {
+            ...(prev.notificationReadState ?? {}),
+            [staffId]: {
+              ...(prev.notificationReadState?.[staffId] ?? {}),
+              [notificationId]: now,
+            },
+          },
+        };
+      });
+    },
+    [mutateData]
+  );
+
+  const markAllNotificationsRead = useCallback(
+    (staffId: string) => {
+      if (!staffId) return;
+      const now = new Date().toISOString();
+      mutateData((prev) => {
+        const existing = prev.notificationReadState?.[staffId] ?? {};
+        const nextMap = { ...existing };
+        let changed = false;
+        for (const notif of prev.notifications ?? []) {
+          if (notif.actorStaffId && notif.actorStaffId === staffId) continue;
+          if (!nextMap[notif.id]) {
+            nextMap[notif.id] = now;
+            changed = true;
+          }
+        }
+        if (!changed) return prev;
+        return {
+          ...prev,
+          notificationReadState: {
+            ...(prev.notificationReadState ?? {}),
+            [staffId]: nextMap,
+          },
+        };
+      });
+    },
+    [mutateData]
   );
 
   const recordSecretAccessLog = useCallback(
@@ -857,6 +1307,9 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
         return next;
       }),
       staffReadState: {},
+      noteCommentReadState: {},
+      notifications: [],
+      notificationReadState: {},
     }));
   }, [mutateData]);
 
@@ -880,8 +1333,15 @@ export function AppDataProvider({ children: childrenNodes }: { children: ReactNo
     addStaffNote,
     updateStaffNote,
     deleteStaffNote,
+    addStaffNoteComment,
+    deleteStaffNoteComment,
+    addStaffNoteReply,
+    deleteStaffNoteReply,
     markChildReflectionsRead,
     markChildStaffNotesRead,
+    markNoteCommentsAndRepliesRead,
+    markNotificationRead,
+    markAllNotificationsRead,
     recordSecretAccessLog,
     addStaffMember,
     updateStaffMember,
